@@ -1,22 +1,82 @@
-# DupClean Studio v3.1 (Kotlin + Jetpack Compose)
+# DupClean Studio
 
-Android media duplicate and screenshot cleaner built with Kotlin and Jetpack Compose.
+DupClean Studio is an Android utility application built with Kotlin and Jetpack Compose for identifying, comparing, and removing duplicate photos, videos, and screenshots on local storage. It combines exact byte-size and duration checks with perceptual difference hashing (`dHash`) and directory exclusion rules to reclaim storage safely.
 
-## Version Progression (v2, v3, v3.1)
+## Overview
 
-- **v2 (`DupCleanStudio-Kotlin-v2.zip`):** Added automatic source priority classification so Instagram, Saved, and Camera originals are marked as `ORIG / KEEP` while Screenshot and Screen Recording duplicates are marked for deletion, even when a screenshot was captured earlier.
-- **v3 (`DupCleanStudio-Kotlin-v3.zip`):** Added side-by-side visual comparison (`SideBySideCompareDialog` with `ContentScale.Fit`, resolution, byte size, duration, date/time, folder path, and instant `Make This Orig` / `Marked Delete` controls) plus persistent folder exclusions (`FolderExclusionBottomSheet` via `SharedPreferences`).
-- **v3.1 (`DupCleanStudio-Kotlin-v3.1-buildable.zip`):** Added video duration clustering precision (`abs(durationA - durationB) <= 500ms` within exact byte-size buckets), EXIF orientation normalization before dual 64-bit dHash computation, local persistent hash cache (`HashCachePrefs`), Android 8-10 delete fallback (`RecoverableSecurityException` and legacy `ContentResolver.delete`), live scan progress with cancel support, filter tabs (`All`, `Photos`, `Videos`, `Screenshots`), reclaimable storage counter, detected folder suggestions in `FolderExclusionBottomSheet`, multi-copy pagination inside `SideBySideCompareDialog`, and root Gradle build scripts for direct VS Code terminal builds.
+Mobile galleries accumulate duplicate media from messaging applications, downloads, burst photography, and screen recordings. DupClean Studio streamlines cleanup by grouping identical or visually similar files, automatically designating the highest-quality original to keep, and offering side-by-side inspection before deletion via Android MediaStore APIs.
+
+## Key Features
+
+* **Dual-Stage Duplicate Detection**: Performs exact-match grouping by file byte size and video duration tolerance, followed by EXIF-aware perceptual hashing (`fullDHash64` and `centerDHash64`) with persistent hash caching.
+* **Automated Priority Classification**: Ranks media items by folder source priority, resolution, file size, and creation timestamp to assign `ORIG_KEEP` and `MARKED_DELETE` roles automatically.
+* **Visual-First Grid & Side-by-Side Comparison**: Displays a pinned original tile alongside horizontally scrollable duplicate candidates sorted by hierarchy, with a centered `Compare` trigger for pinch-to-zoom photo inspection and full-screen playback.
+* **Viewport-Synced Video Previews**: Automatically plays visible duplicate video groups in sync based on `LazyListState` visibility and pauses/resets playback when scrolled off-screen or covered by overlays.
+* **Folder Exclusions & Pre-Scan Filters**: Supports persistent directory exclusions, quick folder skip chips, and a `Screenshots Only` scan mode.
+* **Scoped Storage Compliant Deletion**: Uses `MediaStore.createDeleteRequest` on Android 11+ and `RecoverableSecurityException` handling on Android 10 for batch removal.
+
+## Tech Stack
+
+* **Language**: Kotlin 1.9
+* **UI Framework**: Jetpack Compose (Material 3, Compose BOM 2024.06.00)
+* **Media & Video Playback**: AndroidX Media3 (`media3-exoplayer`, `media3-ui`)
+* **Image & Video Frame Loading**: Coil (`coil-compose`, `coil-video`)
+* **Metadata & Storage**: AndroidX ExifInterface, Android MediaStore API, SharedPreferences
+* **Build System**: Gradle 8.9 (Kotlin DSL), Android Gradle Plugin 8.5.2 (Compile/Target SDK 34, Min SDK 24)
 
 ## Project Structure
 
-- `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties` — Root Gradle project and plugin configuration.
-- `build-and-install.bat` — One-click Windows build and ADB install script for VS Code terminal.
-- `app/build.gradle.kts` — Application build configuration (`versionCode = 5`, `versionName = "3.1.0"`, `androidx.exifinterface`, Compose BOM).
-- `app/src/main/AndroidManifest.xml` — Media and legacy storage permissions.
-- `app/src/main/java/com/dupclean/studio/MainActivity.kt` — Activity entry point and runtime permission request flow.
-- `app/src/main/java/com/dupclean/studio/PriorityClassifier.kt` — Original vs Screenshot/Screen Recording ranking rules.
-- `app/src/main/java/com/dupclean/studio/FolderExclusionPrefs.kt` — Persistent folder exclusion storage using `SharedPreferences`.
-- `app/src/main/java/com/dupclean/studio/HashCachePrefs.kt` — Persistent perceptual hash cache keyed by media ID, modified timestamp, and byte size.
-- `app/src/main/java/com/dupclean/studio/MediaScanner.kt` — MediaStore scanner, exact byte-size + duration tolerance matching, EXIF-corrected dual 64-bit perceptual difference hashing (`fullDHash64` + `centerDHash64`), and progress callbacks.
-- `app/src/main/java/com/dupclean/studio/DupCleanScreen.kt` — Compose UI, filter chips, reclaimable storage counter, scan progress/cancel bar, multi-copy `SideBySideCompareDialog`, and `FolderExclusionBottomSheet`.
+```text
+DupClean-Studio/
+├── app/
+│   ├── build.gradle.kts                  # App-level dependencies and SDK configuration
+│   └── src/main/
+│       ├── AndroidManifest.xml           # Media permissions and MainActivity declaration
+│       └── java/com/dupclean/studio/
+│           ├── MainActivity.kt           # Entry point and runtime media permission gate
+│           ├── DupCleanScreen.kt         # Main Compose UI, synced video grid, compare & fullscreen dialogs
+│           ├── MediaScanner.kt           # MediaStore queries, exact matching, and dual dHash engine
+│           ├── PriorityClassifier.kt     # Heuristic ranking for ORIG_KEEP vs. MARKED_DELETE roles
+│           ├── HashCachePrefs.kt         # Persistent cache for computed perceptual image hashes
+│           └── FolderExclusionPrefs.kt   # Persistent storage for user-excluded directory paths
+├── build.gradle.kts                      # Root Gradle plugin definitions
+├── settings.gradle.kts                   # Module and repository configuration
+└── gradle.properties                     # JVM and AndroidX build flags
+```
+
+## Build and Run
+
+Ensure `ANDROID_HOME` points to your Android SDK and a device is connected via USB or Wireless ADB (`adb devices`).
+
+```cmd
+cd /d "%USERPROFILE%\Desktop\DupClean-Studio"
+set "ANDROID_HOME=C:\Sdk"
+set "GRADLE_HOME=C:\Gradle\gradle-8.9"
+set "GRADLE_OPTS=-Dorg.gradle.daemon=false"
+call C:\Gradle\gradle-8.9\bin\gradle.bat installDebug && adb shell am start -n com.dupclean.studio/.MainActivity
+```
+
+## Development & Edit Logs
+
+* **2026-12-05 — Project Initialization & Repository Setup**
+  * Set up the repository baseline, Gradle Kotlin DSL configuration, and initial project documentation (`README.md`).
+* **2026-12-06 — Core Architecture & MediaStore Query Pipeline**
+  * Established the Android application module structure and implemented initial `MediaStore` querying for local image and video discovery.
+* **2026-12-07 — Exact Match & Perceptual Hashing Engine**
+  * Implemented exact byte-size/duration grouping and perceptual difference hashing (`dHash`) for visually similar duplicate detection.
+* **2026-12-08 — Priority Classification & Keep/Delete Heuristics**
+  * Added `PriorityClassifier` to rank candidates by folder source, resolution, file size, and timestamp for automatic `ORIG_KEEP` selection.
+* **2026-12-09 — Preview UI & Batch Cleanup Controls**
+  * Built the duplicate group preview layout and batch deletion selection workflow using `MediaStore` delete requests.
+* **2026-12-10 — File Handling Safety & Edge-Case Detection**
+  * Improved URI permission safety, screenshot detection heuristics, and edge-case handling for empty or malformed media entries.
+* **2026-12-11 — v1 Release Build & Repository Consolidation**
+  * Finalized the v1 release build configuration, formatting utilities, and repository consolidation.
+* **2026-12-12 — Side-by-Side Comparison & Folder Exclusions**
+  * Added the side-by-side comparison dialog, `FolderExclusionPrefs`, and preset/custom directory exclusion controls.
+* **2026-12-13 — Hash Cache, EXIF Normalization & Legacy Delete Support**
+  * Added `HashCachePrefs` for faster repeat scans, EXIF orientation normalization during `dHash` computation, live scan progress indicators, and Android 10 `RecoverableSecurityException` delete support.
+* **2026-12-14 — Video Frame Thumbnails, Manual Scan & Runtime Permissions**
+  * Registered `VideoFrameDecoder.Factory()` in Coil for video frame thumbnails, integrated Media3 `ExoPlayer` for inline/full-screen playback, switched to explicit manual **Scan Now** controls with compact stats, and added Android 13/14+ runtime permission gating in `MainActivity.kt`.
+* **2026-12-15 — Viewport-Synced Video Previews & Visual-First Grid**
+  * Replaced manual grid play buttons with `LazyListState` visibility-aware playback that auto-plays visible duplicate videos in sync and pauses/resets when off-screen, pinned `ORIG / KEEP` on the left with horizontally scrollable ranked duplicates on the right, and added a single centered `Compare` pill.
