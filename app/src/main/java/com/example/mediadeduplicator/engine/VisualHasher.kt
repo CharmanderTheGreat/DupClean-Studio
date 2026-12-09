@@ -18,14 +18,6 @@ data class VisualSignature(
     val centerHash: Long
 )
 
-/**
- * Generates dual 64-bit perceptual difference hashes (dHash):
- * 1. fullHash: compares the whole frame.
- * 2. centerHash: crops the center 70% region so an Instagram save matches a Screenshot
- *    even when the screenshot includes the phone status bar, navigation bar, or IG top/bottom UI.
- *
- * Filename is intentionally NEVER used in hashing or matching.
- */
 object VisualHasher {
 
     fun computeImageSignature(contentResolver: ContentResolver, uri: Uri): VisualSignature {
@@ -42,9 +34,6 @@ object VisualHasher {
         }
     }
 
-    /**
-     * Samples 3 frames (20%, 50%, 80% of duration) from a video for both full and center regions.
-     */
     fun computeVideoCompositeSignature(
         contentResolver: ContentResolver,
         uri: Uri,
@@ -148,7 +137,6 @@ object VisualHasher {
         }
 
         val srcRect = if (cropCenter && source.width >= 20 && source.height >= 20) {
-            // Focus on middle 70% vertically and 80% horizontally to strip phone status bars / IG headers
             val marginX = (source.width * 0.10f).toInt()
             val marginY = (source.height * 0.15f).toInt()
             Rect(marginX, marginY, source.width - marginX, source.height - marginY)

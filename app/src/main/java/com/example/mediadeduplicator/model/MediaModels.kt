@@ -73,6 +73,9 @@ data class MediaItem(
 ) {
     val pixelArea: Long
         get() = width.toLong() * height.toLong()
+
+    val bucketFolder: String
+        get() = relativePath.trim('/').ifBlank { "Root Storage" }
 }
 
 data class DuplicateGroup(
@@ -90,6 +93,7 @@ data class DuplicateGroup(
 
 data class ScanSummary(
     val totalScanned: Int = 0,
+    val excludedCount: Int = 0,
     val duplicateGroupsCount: Int = 0,
     val duplicateFilesCount: Int = 0,
     val potentialSavingsBytes: Long = 0L,
@@ -98,10 +102,6 @@ data class ScanSummary(
 
 object MediaClassifier {
 
-    /**
-     * Classifies whether a file came from Instagram/Saved folders vs Screenshots/ScreenRecorder,
-     * independent of whether two files share the exact same filename.
-     */
     fun classifySource(relativePath: String, displayName: String): MediaSourceCategory {
         val path = relativePath.lowercase(Locale.US)
         val name = displayName.lowercase(Locale.US)
@@ -147,13 +147,6 @@ object MediaClassifier {
         return MediaSourceCategory.DOWNLOADS_OTHER
     }
 
-    /**
-     * Ranks which file should be kept as the TRUE ORIGINAL (index 0):
-     * 1. Source priority (e.g., Instagram/Saved = 85 beats Screenshot = 10 even if Screenshot was taken earlier!)
-     * 2. Higher resolution (pixelArea)
-     * 3. Larger byte size (less compressed)
-     * 4. Older dateAddedSec as final tie-breaker
-     */
     fun originalKeeperComparator(): Comparator<MediaItem> {
         return compareByDescending<MediaItem> { it.sourceCategory.priorityRank }
             .thenByDescending { it.pixelArea }

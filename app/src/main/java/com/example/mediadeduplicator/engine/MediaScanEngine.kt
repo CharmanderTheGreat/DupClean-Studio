@@ -13,23 +13,48 @@ import com.example.mediadeduplicator.model.MediaSourceCategory
 import com.example.mediadeduplicator.model.ScanSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.abs
 
 data class ScanOutput(
     val groups: List<DuplicateGroup>,
-    val summary: ScanSummary
+    val summary: ScanSummary,
+    val discoveredFolders: List<String>
 )
 
 class MediaScanEngine(private val contentResolver: ContentResolver) {
 
     suspend fun scanAndGroupDuplicates(
         strictness: MatchStrictness,
+        excludedFolders: Set<String> = emptySet(),
         onProgress: (scanned: Int, total: Int, phase: String) -> Unit = { _, _, _ -> }
     ): ScanOutput = withContext(Dispatchers.IO) {
         val startTime = System.currentTimeMillis()
 
-        val rawImages = queryImages()
-        val rawVideos = queryVideos()
+        val allRawImages = queryImages()
+        val allRawVideos = queryVideos()
+
+        val discoveredFolders = (allRawImages + allRawVideos)
+            .map { it.bucketFolder }
+            .distinct()
+            .sorted()
+
+        val normalizedExcluded = excludedFolders
+            .map { it.trim('/').lowercase(Locale.US) }
+            .filter { it.isNotBlank() }
+
+        fun isExcluded(item: MediaItem): Boolean {
+            if (normalizedExcluded.isEmpty()) return false
+            val folderLower = item.bucketFolder.lowercase(Locale.US)
+            return normalizedExcluded.any { ex ->
+                folderLower == ex || folderLower.startsWith("$ex/")
+            }
+        }
+
+        val rawImages = allRawImages.filterNot(::isExcluded)
+        val rawVideos = allRawVideos.filterNot(::isExcluded)
+        val excludedCount = (allRawImages.size + allRawVideos.size) - (rawImages.size + rawVideos.size)
+
         val totalCount = rawImages.size + rawVideos.size
         var processed = 0
 
@@ -73,23 +98,20 @@ class MediaScanEngine(private val contentResolver: ContentResolver) {
         val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
         val summary = ScanSummary(
             totalScanned = totalCount,
+            excludedCount = excludedCount,
             duplicateGroupsCount = allGroups.size,
             duplicateFilesCount = allGroups.sumOf { (it.items.size - 1).coerceAtLeast(0) },
             potentialSavingsBytes = allGroups.sumOf { it.reclaimableBytes },
             scanDurationMs = elapsed
         )
 
-        ScanOutput(groups = allGroups, summary = summary)
+        ScanOutput(
+            groups = allGroups,
+            summary = summary,
+            discoveredFolders = discoveredFolders
+        )
     }
 
-    /**
-     * Never groups files by displayName alone.
-     * In IG_VS_SCREENSHOT_SMART mode:
-     * - Compares both fullFrame dHash and centerCropped dHash so a saved Instagram post/reel
-     *   matches a Screenshot / Screen Recording of the same content.
-     * - Orders the group via MediaClassifier.originalKeeperComparator() so Instagram/Saved/Camera
-     *   is ALWAYS marked KEEP (index 0) and Screenshots are marked for deletion.
-     */
     private fun groupItems(
         items: List<MediaItem>,
         kind: MediaKind,
@@ -118,7 +140,6 @@ class MediaScanEngine(private val contentResolver: ContentResolver) {
                 val sizeOk = if (strictness.requireExactBytes) {
                     anchor.sizeBytes == candidate.sizeBytes
                 } else if (involvesScreenshot) {
-                    // Screenshots have different file size due to screen resolution & PNG/JPEG compression
                     true
                 } else {
                     if (anchor.sizeBytes > 0 && candidate.sizeBytes > 0) {
@@ -160,7 +181,6 @@ class MediaScanEngine(private val contentResolver: ContentResolver) {
 
             if (cluster.size > 1) {
                 visited[i] = true
-                // Smart priority: Instagram/Saved/Camera wins over Screenshot regardless of timestamp
                 val ordered = cluster.sortedWith(MediaClassifier.originalKeeperComparator())
                 val keeper = ordered.first()
                 val hasScreenshotCopy = ordered.drop(1).any {
