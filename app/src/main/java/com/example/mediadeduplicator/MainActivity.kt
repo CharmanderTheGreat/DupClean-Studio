@@ -67,6 +67,10 @@ class MainActivity : ComponentActivity() {
                     onPromoteOriginal = { groupId, uri -> viewModel.promoteItemAsOriginal(groupId, uri) },
                     onSelectGroupDuplicates = { viewModel.selectAllDuplicatesInGroup(it) },
                     onSelectScreenshotsOnly = { viewModel.selectAllScreenshotsOnly() },
+                    onOpenCompareDialog = { viewModel.openSideBySideCompare(it) },
+                    onCloseCompareDialog = { viewModel.closeSideBySideCompare() },
+                    onToggleExcludedFolder = { viewModel.toggleExcludedFolder(it) },
+                    onAddCustomExcludedFolder = { viewModel.addCustomExcludedFolder(it) },
                     onDeleteSelected = { viewModel.requestDeleteSelected() }
                 )
             }

@@ -1,6 +1,7 @@
 package com.example.mediadeduplicator.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,7 +10,6 @@ import com.example.mediadeduplicator.data.MediaDeletionManager
 import com.example.mediadeduplicator.engine.MediaScanEngine
 import com.example.mediadeduplicator.model.DuplicateGroup
 import com.example.mediadeduplicator.model.MatchStrictness
-import com.example.mediadeduplicator.model.MediaKind
 import com.example.mediadeduplicator.model.MediaSourceCategory
 import com.example.mediadeduplicator.model.ScanSummary
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +34,14 @@ data class DeduplicatorUiState(
     val groups: List<DuplicateGroup> = emptyList(),
     val summary: ScanSummary = ScanSummary(),
     val selectedForDeletion: Set<Uri> = emptySet(),
+    val excludedFolders: Set<String> = emptySet(),
+    val availableFolders: List<String> = listOf(
+        "Pictures/WhatsApp Images",
+        "Pictures/Telegram",
+        "DCIM/Camera",
+        "Download"
+    ),
+    val compareDialogGroup: DuplicateGroup? = null,
     val pendingConsentUris: Set<Uri> = emptySet(),
     val pendingIntentSender: android.content.IntentSender? = null,
     val statusMessage: String? = null
@@ -41,10 +49,15 @@ data class DeduplicatorUiState(
 
 class DeduplicatorViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val prefs = application.getSharedPreferences("dupclean_prefs", Context.MODE_PRIVATE)
     private val scanEngine = MediaScanEngine(application.contentResolver)
     private val deletionManager = MediaDeletionManager(application.contentResolver)
 
-    private val _uiState = MutableStateFlow(DeduplicatorUiState())
+    private val _uiState = MutableStateFlow(
+        DeduplicatorUiState(
+            excludedFolders = prefs.getStringSet("excluded_folders", emptySet()) ?: emptySet()
+        )
+    )
     val uiState: StateFlow<DeduplicatorUiState> = _uiState.asStateFlow()
 
     fun setStrictness(strictness: MatchStrictness) {
@@ -55,8 +68,49 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
         _uiState.update { it.copy(filter = filter) }
     }
 
+    fun openSideBySideCompare(group: DuplicateGroup) {
+        _uiState.update { it.copy(compareDialogGroup = group) }
+    }
+
+    fun closeSideBySideCompare() {
+        _uiState.update { it.copy(compareDialogGroup = null) }
+    }
+
+    fun toggleExcludedFolder(folderPath: String) {
+        val cleaned = folderPath.trim('/')
+        if (cleaned.isBlank()) return
+        _uiState.update { state ->
+            val updated = if (cleaned in state.excludedFolders) {
+                state.excludedFolders - cleaned
+            } else {
+                state.excludedFolders + cleaned
+            }
+            prefs.edit().putStringSet("excluded_folders", updated).apply()
+            val mergedFolders = (state.availableFolders + updated).distinct().sorted()
+            state.copy(
+                excludedFolders = updated,
+                availableFolders = mergedFolders
+            )
+        }
+    }
+
+    fun addCustomExcludedFolder(customPath: String) {
+        val cleaned = customPath.trim().trim('/')
+        if (cleaned.isBlank()) return
+        _uiState.update { state ->
+            val updated = state.excludedFolders + cleaned
+            prefs.edit().putStringSet("excluded_folders", updated).apply()
+            val mergedFolders = (state.availableFolders + updated).distinct().sorted()
+            state.copy(
+                excludedFolders = updated,
+                availableFolders = mergedFolders
+            )
+        }
+    }
+
     fun startScan() {
         val currentStrictness = _uiState.value.strictness
+        val currentExcluded = _uiState.value.excludedFolders
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -67,7 +121,10 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
                 )
             }
 
-            val output = scanEngine.scanAndGroupDuplicates(currentStrictness) { scanned, total, phase ->
+            val output = scanEngine.scanAndGroupDuplicates(
+                strictness = currentStrictness,
+                excludedFolders = currentExcluded
+            ) { scanned, total, phase ->
                 val ratio = if (total > 0) scanned.toFloat() / total.toFloat() else 0f
                 _uiState.update {
                     it.copy(
@@ -77,10 +134,13 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
                 }
             }
 
-            // Index 0 is the ranked Original (e.g., Instagram/Saved/Camera); drop(1) selects Screenshots & copies
             val defaultSelection = output.groups
                 .flatMap { group -> group.items.drop(1).map { it.uri } }
                 .toSet()
+
+            val mergedFolders = (_uiState.value.availableFolders + output.discoveredFolders + currentExcluded)
+                .distinct()
+                .sorted()
 
             _uiState.update {
                 it.copy(
@@ -90,6 +150,7 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
                     groups = output.groups,
                     summary = output.summary,
                     selectedForDeletion = defaultSelection,
+                    availableFolders = mergedFolders,
                     statusMessage = if (output.groups.isEmpty()) {
                         "No duplicate images or videos matched your criteria."
                     } else {
@@ -111,10 +172,6 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /**
-     * Allows user to manually promote any item in a group to be the kept original (index 0)
-     * and auto-checks the remaining copies (such as screenshots).
-     */
     fun promoteItemAsOriginal(groupId: String, keeperUri: Uri) {
         _uiState.update { state ->
             var newSelection = state.selectedForDeletion
@@ -132,7 +189,12 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
                     )
                 }
             }
-            state.copy(groups = updatedGroups, selectedForDeletion = newSelection)
+            val refreshedDialogGroup = updatedGroups.find { it.groupId == state.compareDialogGroup?.groupId }
+            state.copy(
+                groups = updatedGroups,
+                selectedForDeletion = newSelection,
+                compareDialogGroup = refreshedDialogGroup
+            )
         }
     }
 
@@ -205,9 +267,11 @@ class DeduplicatorViewModel(application: Application) : AndroidViewModel(applica
             }
             val remainingSelection = state.selectedForDeletion - deletedUris
             val newSavings = updatedGroups.sumOf { it.reclaimableBytes }
+            val updatedDialogGroup = updatedGroups.find { it.groupId == state.compareDialogGroup?.groupId }
             state.copy(
                 groups = updatedGroups,
                 selectedForDeletion = remainingSelection,
+                compareDialogGroup = updatedDialogGroup,
                 summary = state.summary.copy(
                     duplicateGroupsCount = updatedGroups.size,
                     duplicateFilesCount = updatedGroups.sumOf { (it.items.size - 1).coerceAtLeast(0) },
