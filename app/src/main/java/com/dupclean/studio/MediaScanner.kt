@@ -45,9 +45,18 @@ data class ScanProgress(
     val stage: String
 )
 
+data class ScanStats(
+    val totalQueriedImages: Int,
+    val totalQueriedVideos: Int,
+    val excludedSkippedCount: Int,
+    val exactMatchedCount: Int,
+    val visualHashedCount: Int
+)
+
 data class ScanResult(
     val groups: List<DuplicateGroup>,
-    val detectedFolders: List<String>
+    val detectedFolders: List<String>,
+    val stats: ScanStats
 )
 
 object MediaScanner {
@@ -56,20 +65,41 @@ object MediaScanner {
         resolver: ContentResolver,
         exclusionPrefs: FolderExclusionPrefs,
         hashCachePrefs: HashCachePrefs,
+        screenshotsOnly: Boolean = false,
         onProgress: (ScanProgress) -> Unit = {}
     ): ScanResult {
         onProgress(ScanProgress(0, 0, "Querying MediaStore..."))
         val folderCounts = mutableMapOf<String, Int>()
-        val allMedia = mutableListOf<MediaItem>()
-        allMedia += queryImages(resolver, exclusionPrefs, folderCounts)
-        allMedia += queryVideos(resolver, exclusionPrefs, folderCounts)
+        var skippedCount = 0
+
+        val imageQuery = queryImages(resolver, exclusionPrefs, folderCounts, screenshotsOnly)
+        val videoQuery = if (screenshotsOnly) {
+            QueryOutcome(emptyList(), 0)
+        } else {
+            queryVideos(resolver, exclusionPrefs, folderCounts)
+        }
+
+        skippedCount += imageQuery.skipped + videoQuery.skipped
+        val allMedia = mutableListOf<MediaItem>().apply {
+            addAll(imageQuery.items)
+            addAll(videoQuery.items)
+        }
+
+        val totalImages = imageQuery.items.size
+        val totalVideos = videoQuery.items.size
+        onProgress(
+            ScanProgress(
+                processed = 0,
+                total = allMedia.size,
+                stage = "Loaded $totalImages photos & $totalVideos videos..."
+            )
+        )
 
         currentCoroutineContext().ensureActive()
 
         val groups = mutableListOf<DuplicateGroup>()
         val usedIds = mutableSetOf<Long>()
 
-        // 1. Exact byte-size clustering with boundary-safe <= 500ms video duration check
         val bySize = allMedia
             .filter { it.sizeBytes > 0L }
             .groupBy { "${it.isVideo}_${it.sizeBytes}" }
@@ -113,7 +143,6 @@ object MediaScanner {
             }
         }
 
-        // 2. EXIF-normalized dual 64-bit dHash with persistent cache
         val candidates = allMedia.filter { !it.isVideo && it.id !in usedIds }
         val hashedImages = mutableListOf<MediaItem>()
         val newCacheEntries = mutableMapOf<Long, String>()
@@ -126,7 +155,7 @@ object MediaScanner {
                     ScanProgress(
                         processed = index + 1,
                         total = totalCandidates,
-                        stage = "Analyzing visual hashes (${index + 1} / $totalCandidates)"
+                        stage = "Visual hash ${index + 1}/$totalCandidates (Total: $totalImages photos, $totalVideos videos)"
                     )
                 )
             }
@@ -188,15 +217,32 @@ object MediaScanner {
             .filter { it.isNotEmpty() }
             .take(12)
 
-        return ScanResult(groups = groups, detectedFolders = topFolders)
+        return ScanResult(
+            groups = groups,
+            detectedFolders = topFolders,
+            stats = ScanStats(
+                totalQueriedImages = totalImages,
+                totalQueriedVideos = totalVideos,
+                excludedSkippedCount = skippedCount,
+                exactMatchedCount = usedIds.size,
+                visualHashedCount = hashedImages.size
+            )
+        )
     }
+
+    private data class QueryOutcome(
+        val items: List<MediaItem>,
+        val skipped: Int
+    )
 
     private fun queryImages(
         resolver: ContentResolver,
         exclusionPrefs: FolderExclusionPrefs,
-        folderCounts: MutableMap<String, Int>
-    ): List<MediaItem> {
+        folderCounts: MutableMap<String, Int>,
+        screenshotsOnly: Boolean
+    ): QueryOutcome {
         val list = mutableListOf<MediaItem>()
+        var skipped = 0
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
@@ -230,10 +276,13 @@ object MediaScanner {
                 if (normalized.isNotEmpty()) {
                     folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
                 }
-                if (exclusionPrefs.isExcluded(relPath)) continue
+                if (exclusionPrefs.isExcluded(relPath)) {
+                    skipped++
+                    continue
+                }
 
                 val id = cursor.getLong(idCol)
-                list += MediaItem(
+                val item = MediaItem(
                     id = id,
                     uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id),
                     displayName = cursor.getString(nameCol) ?: "image_$id",
@@ -246,17 +295,23 @@ object MediaScanner {
                     dateModifiedSec = cursor.getLong(modCol),
                     isVideo = false
                 )
+                if (screenshotsOnly && !PriorityClassifier.isScreenshotLike(item)) {
+                    skipped++
+                    continue
+                }
+                list += item
             }
         }
-        return list
+        return QueryOutcome(list, skipped)
     }
 
     private fun queryVideos(
         resolver: ContentResolver,
         exclusionPrefs: FolderExclusionPrefs,
         folderCounts: MutableMap<String, Int>
-    ): List<MediaItem> {
+    ): QueryOutcome {
         val list = mutableListOf<MediaItem>()
+        var skipped = 0
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
@@ -292,7 +347,10 @@ object MediaScanner {
                 if (normalized.isNotEmpty()) {
                     folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
                 }
-                if (exclusionPrefs.isExcluded(relPath)) continue
+                if (exclusionPrefs.isExcluded(relPath)) {
+                    skipped++
+                    continue
+                }
 
                 val id = cursor.getLong(idCol)
                 list += MediaItem(
@@ -310,7 +368,7 @@ object MediaScanner {
                 )
             }
         }
-        return list
+        return QueryOutcome(list, skipped)
     }
 
     private fun computeDualDHash(resolver: ContentResolver, item: MediaItem): MediaItem? {

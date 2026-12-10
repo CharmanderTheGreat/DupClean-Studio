@@ -58,15 +58,26 @@ fun DupCleanScreen() {
 
     var groups by remember { mutableStateOf<List<DuplicateGroup>>(emptyList()) }
     var detectedFolders by remember { mutableStateOf<List<String>>(emptyList()) }
+    var scanStats by remember { mutableStateOf<ScanStats?>(null) }
     var scanJob by remember { mutableStateOf<Job?>(null) }
     var scanProgress by remember { mutableStateOf<ScanProgress?>(null) }
     var selectedTab by remember { mutableStateOf(MediaFilterTab.ALL) }
+    var screenshotsOnlyMode by remember { mutableStateOf(false) }
     var comparingGroup by remember { mutableStateOf<DuplicateGroup?>(null) }
     var showExclusionSheet by remember { mutableStateOf(false) }
     var excludedFolders by remember { mutableStateOf(exclusionPrefs.getExcludedFolders().toList()) }
     var legacyPendingUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
     val isScanning = scanJob?.isActive == true
+
+    val quickExclusionSuggestions = remember(detectedFolders) {
+        (detectedFolders + listOf(
+            "DCIM/Camera",
+            "Pictures/Instagram",
+            "Pictures/WhatsApp Images",
+            "Movies"
+        )).distinct().take(6)
+    }
 
     fun triggerScan() {
         scanJob?.cancel()
@@ -78,6 +89,7 @@ fun DupCleanScreen() {
                         resolver = context.contentResolver,
                         exclusionPrefs = exclusionPrefs,
                         hashCachePrefs = hashCachePrefs,
+                        screenshotsOnly = screenshotsOnlyMode,
                         onProgress = { progress ->
                             scanProgress = progress
                         }
@@ -85,8 +97,8 @@ fun DupCleanScreen() {
                 }
                 groups = result.groups
                 detectedFolders = result.detectedFolders
+                scanStats = result.stats
             } catch (_: CancellationException) {
-                // Scan cancelled by user
             } finally {
                 scanProgress = null
             }
@@ -218,15 +230,43 @@ fun DupCleanScreen() {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Duplicate & Screenshot Scanner",
+                        text = "Pre-Scan Suggestions & Controls",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Groups: ${groups.size} | Reclaimable: ${formatBytes(totalReclaimableBytes)} | Excluded: ${excludedFolders.size}",
+                        text = "Tap folders to exclude before scanning, or toggle Screenshots Only:",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = screenshotsOnlyMode,
+                            onClick = { screenshotsOnlyMode = !screenshotsOnlyMode },
+                            label = { Text("Screenshots Only") }
+                        )
+                        quickExclusionSuggestions.forEach { folder ->
+                            val isExcluded = excludedFolders.contains(folder)
+                            FilterChip(
+                                selected = isExcluded,
+                                onClick = {
+                                    if (isExcluded) {
+                                        exclusionPrefs.removeFolder(folder)
+                                    } else {
+                                        exclusionPrefs.addFolder(folder)
+                                    }
+                                    excludedFolders = exclusionPrefs.getExcludedFolders().toList()
+                                },
+                                label = {
+                                    Text(if (isExcluded) "Skipped: $folder" else "Skip $folder")
+                                }
+                            )
+                        }
+                    }
 
                     scanProgress?.let { progress ->
                         Spacer(Modifier.height(10.dp))
@@ -242,6 +282,38 @@ fun DupCleanScreen() {
                             )
                         } else {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    scanStats?.let { stats ->
+                        if (!isScanning) {
+                            Spacer(Modifier.height(10.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = "Scan Summary Indicator",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "Photos: ${stats.totalQueriedImages} • Videos: ${stats.totalQueriedVideos} • Skipped: ${stats.excludedSkippedCount}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Text(
+                                        text = "Exact Matches: ${stats.exactMatchedCount} • Visual Hashed: ${stats.visualHashedCount} • Groups: ${groups.size}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Text(
+                                        text = "Marked for Delete: ${markedAll.size} files (${formatBytes(totalReclaimableBytes)})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -262,7 +334,7 @@ fun DupCleanScreen() {
                             }
                         }
                         OutlinedButton(onClick = { showExclusionSheet = true }) {
-                            Text("Exclude Folders")
+                            Text("All Exclusions (${excludedFolders.size})")
                         }
                         if (markedAll.isNotEmpty()) {
                             FilledTonalButton(onClick = { requestBatchDelete(markedAll) }) {
