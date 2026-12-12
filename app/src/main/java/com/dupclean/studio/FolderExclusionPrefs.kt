@@ -3,34 +3,38 @@ package com.dupclean.studio
 import android.content.Context
 
 class FolderExclusionPrefs(context: Context) {
-    private val prefs = context.getSharedPreferences("dupclean_exclusions", Context.MODE_PRIVATE)
-    private val keyExcluded = "excluded_folders"
+    private val prefs = context.getSharedPreferences("dupclean_folder_exclusions", Context.MODE_PRIVATE)
+    private val key = "excluded_folders"
+
+    fun normalizePath(rawPath: String): String {
+        return rawPath.trim()
+            .replace("\\", "/")
+            .trim('/')
+    }
 
     fun getExcludedFolders(): Set<String> {
-        return prefs.getStringSet(keyExcluded, emptySet())?.toSet() ?: emptySet()
+        return prefs.getStringSet(key, emptySet())?.map { normalizePath(it) }?.toSet() ?: emptySet()
     }
 
-    fun addFolder(relativePath: String) {
-        val normalized = normalizePath(relativePath)
+    fun addFolder(path: String) {
+        val normalized = normalizePath(path)
         if (normalized.isEmpty()) return
         val updated = getExcludedFolders().toMutableSet().apply { add(normalized) }
-        prefs.edit().putStringSet(keyExcluded, updated).apply()
+        prefs.edit().putStringSet(key, updated).apply()
     }
 
-    fun removeFolder(relativePath: String) {
-        val normalized = normalizePath(relativePath)
+    fun removeFolder(path: String) {
+        val normalized = normalizePath(path)
         val updated = getExcludedFolders().toMutableSet().apply { remove(normalized) }
-        prefs.edit().putStringSet(keyExcluded, updated).apply()
+        prefs.edit().putStringSet(key, updated).apply()
     }
 
     fun isExcluded(relativePath: String): Boolean {
-        val target = normalizePath(relativePath)
+        val normalizedTarget = normalizePath(relativePath).lowercase()
+        if (normalizedTarget.isEmpty()) return false
         return getExcludedFolders().any { excluded ->
-            target == excluded || target.startsWith("$excluded/")
+            val normEx = excluded.lowercase()
+            normalizedTarget == normEx || normalizedTarget.startsWith("$normEx/")
         }
-    }
-
-    fun normalizePath(path: String): String {
-        return path.trim().trim('/').replace("\\", "/")
     }
 }

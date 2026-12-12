@@ -7,51 +7,37 @@ enum class SourceRole {
 
 object PriorityClassifier {
 
-    private val originalKeywords = listOf(
-        "dcim/camera",
-        "pictures/instagram",
-        "instagram",
-        "dcim/restored",
-        "pictures/saved",
-        "download"
-    )
-
-    private val screenshotKeywords = listOf(
-        "screenshots",
-        "screenshot",
-        "screenrecorder",
-        "screen_recording",
-        "screen recording",
-        "dcim/screen"
-    )
-
     fun isScreenshotLike(item: MediaItem): Boolean {
-        val pathLower = item.relativePath.lowercase()
-        val nameLower = item.displayName.lowercase()
-        return screenshotKeywords.any { pathLower.contains(it) || nameLower.contains(it) }
+        val path = item.relativePath.lowercase()
+        val name = item.displayName.lowercase()
+        return path.contains("screenshot") ||
+            path.contains("screen_recorder") ||
+            path.contains("screenrecording") ||
+            path.contains("screen recording") ||
+            name.startsWith("screenshot") ||
+            name.startsWith("scr_") ||
+            name.startsWith("screenrecording")
     }
 
-    fun scoreOriginality(item: MediaItem): Int {
-        val pathLower = item.relativePath.lowercase()
-        var score = 0
-
-        if (isScreenshotLike(item)) {
-            score -= 100
+    private fun folderPriorityScore(item: MediaItem): Int {
+        val path = item.relativePath.lowercase()
+        return when {
+            isScreenshotLike(item) -> 10
+            path.contains("dcim/camera") -> 100
+            path.contains("pictures/instagram") -> 95
+            path.contains("pictures/facebook") || path.contains("pictures/messenger") -> 90
+            path.contains("saved") || path.contains("download") -> 85
+            path.contains("whatsapp") || path.contains("telegram") || path.contains("viber") -> 75
+            else -> 60
         }
-        if (originalKeywords.any { pathLower.contains(it) }) {
-            score += 80
-        }
-
-        val pixels = item.width.toLong() * item.height.toLong()
-        score += (pixels / 500_000L).toInt().coerceAtMost(40)
-        score += (item.sizeBytes / 250_000L).toInt().coerceAtMost(20)
-
-        return score
     }
 
     fun assignRoles(items: List<MediaItem>): List<DuplicateEntry> {
+        if (items.isEmpty()) return emptyList()
         val sorted = items.sortedWith(
-            compareByDescending<MediaItem> { scoreOriginality(it) }
+            compareByDescending<MediaItem> { folderPriorityScore(it) }
+                .thenByDescending { it.width.toLong() * it.height.toLong() }
+                .thenByDescending { it.sizeBytes }
                 .thenBy { it.dateAddedSec }
         )
         return sorted.mapIndexed { index, media ->
