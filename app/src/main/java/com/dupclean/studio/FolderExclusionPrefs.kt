@@ -30,7 +30,7 @@ class FolderExclusionPrefs(context: Context) {
         }
     }
 
-    private fun normalizePath(path: String): String {
-        return path.trim().trim('/').replace("\", "/")
+    fun normalizePath(path: String): String {
+        return path.trim().trim('/').replace("\\", "/")
     }
 }

@@ -25,12 +25,17 @@ object PriorityClassifier {
         "dcim/screen"
     )
 
-    fun scoreOriginality(item: MediaItem): Int {
+    fun isScreenshotLike(item: MediaItem): Boolean {
         val pathLower = item.relativePath.lowercase()
         val nameLower = item.displayName.lowercase()
+        return screenshotKeywords.any { pathLower.contains(it) || nameLower.contains(it) }
+    }
+
+    fun scoreOriginality(item: MediaItem): Int {
+        val pathLower = item.relativePath.lowercase()
         var score = 0
 
-        if (screenshotKeywords.any { pathLower.contains(it) || nameLower.contains(it) }) {
+        if (isScreenshotLike(item)) {
             score -= 100
         }
         if (originalKeywords.any { pathLower.contains(it) }) {

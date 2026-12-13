@@ -4,8 +4,12 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.abs
 
 data class MediaItem(
@@ -18,6 +22,7 @@ data class MediaItem(
     val width: Int,
     val height: Int,
     val dateAddedSec: Long,
+    val dateModifiedSec: Long,
     val isVideo: Boolean,
     val fullDHash64: Long = 0L,
     val centerDHash64: Long = 0L
@@ -34,52 +39,131 @@ data class DuplicateGroup(
     val entries: List<DuplicateEntry>
 )
 
+data class ScanProgress(
+    val processed: Int,
+    val total: Int,
+    val stage: String
+)
+
+data class ScanResult(
+    val groups: List<DuplicateGroup>,
+    val detectedFolders: List<String>
+)
+
 object MediaScanner {
 
-    fun scanDuplicates(
+    suspend fun scanDuplicates(
         resolver: ContentResolver,
-        exclusionPrefs: FolderExclusionPrefs
-    ): List<DuplicateGroup> {
+        exclusionPrefs: FolderExclusionPrefs,
+        hashCachePrefs: HashCachePrefs,
+        onProgress: (ScanProgress) -> Unit = {}
+    ): ScanResult {
+        onProgress(ScanProgress(0, 0, "Querying MediaStore..."))
+        val folderCounts = mutableMapOf<String, Int>()
         val allMedia = mutableListOf<MediaItem>()
-        allMedia += queryImages(resolver, exclusionPrefs)
-        allMedia += queryVideos(resolver, exclusionPrefs)
+        allMedia += queryImages(resolver, exclusionPrefs, folderCounts)
+        allMedia += queryVideos(resolver, exclusionPrefs, folderCounts)
+
+        currentCoroutineContext().ensureActive()
 
         val groups = mutableListOf<DuplicateGroup>()
         val usedIds = mutableSetOf<Long>()
 
-        val bySizeAndDuration = allMedia
+        // 1. Exact byte-size clustering with boundary-safe <= 500ms video duration check
+        val bySize = allMedia
             .filter { it.sizeBytes > 0L }
-            .groupBy { "${it.isVideo}_${it.sizeBytes}_${it.durationMs / 500L}" }
+            .groupBy { "${it.isVideo}_${it.sizeBytes}" }
 
-        for ((key, bucket) in bySizeAndDuration) {
-            if (bucket.size > 1) {
+        for ((key, bucket) in bySize) {
+            if (bucket.size <= 1) continue
+            if (!bucket.first().isVideo) {
                 bucket.forEach { usedIds.add(it.id) }
                 groups += DuplicateGroup(
                     groupId = "exact_$key",
-                    matchReason = if (bucket.first().isVideo) {
-                        "Exact Byte Size & Video Duration Match"
-                    } else {
-                        "Exact Byte Size Match"
-                    },
+                    matchReason = "Exact Byte Size Match",
                     entries = PriorityClassifier.assignRoles(bucket)
                 )
+            } else {
+                val sortedVideos = bucket.sortedBy { it.durationMs }
+                var cluster = mutableListOf(sortedVideos.first())
+                for (idx in 1 until sortedVideos.size) {
+                    val current = sortedVideos[idx]
+                    if (abs(current.durationMs - cluster.last().durationMs) <= 500L) {
+                        cluster += current
+                    } else {
+                        if (cluster.size > 1) {
+                            cluster.forEach { usedIds.add(it.id) }
+                            groups += DuplicateGroup(
+                                groupId = "exact_${key}_${cluster.first().id}",
+                                matchReason = "Exact Byte Size & Video Duration Match",
+                                entries = PriorityClassifier.assignRoles(cluster)
+                            )
+                        }
+                        cluster = mutableListOf(current)
+                    }
+                }
+                if (cluster.size > 1) {
+                    cluster.forEach { usedIds.add(it.id) }
+                    groups += DuplicateGroup(
+                        groupId = "exact_${key}_${cluster.first().id}",
+                        matchReason = "Exact Byte Size & Video Duration Match",
+                        entries = PriorityClassifier.assignRoles(cluster)
+                    )
+                }
             }
         }
 
-        val remainingImages = allMedia
-            .filter { !it.isVideo && it.id !in usedIds }
-            .mapNotNull { item -> computeDualDHash(resolver, item) }
+        // 2. EXIF-normalized dual 64-bit dHash with persistent cache
+        val candidates = allMedia.filter { !it.isVideo && it.id !in usedIds }
+        val hashedImages = mutableListOf<MediaItem>()
+        val newCacheEntries = mutableMapOf<Long, String>()
+        val totalCandidates = candidates.size
 
-        val visited = BooleanArray(remainingImages.size)
-        for (i in remainingImages.indices) {
+        candidates.forEachIndexed { index, item ->
+            currentCoroutineContext().ensureActive()
+            if (index % 15 == 0 || index == totalCandidates - 1) {
+                onProgress(
+                    ScanProgress(
+                        processed = index + 1,
+                        total = totalCandidates,
+                        stage = "Analyzing visual hashes (${index + 1} / $totalCandidates)"
+                    )
+                )
+            }
+
+            val cached = hashCachePrefs.get(item.id, item.sizeBytes, item.dateModifiedSec)
+            if (cached != null) {
+                hashedImages += item.copy(
+                    fullDHash64 = cached.fullDHash64,
+                    centerDHash64 = cached.centerDHash64
+                )
+            } else {
+                val computed = computeDualDHash(resolver, item)
+                if (computed != null) {
+                    hashedImages += computed
+                    newCacheEntries[item.id] = hashCachePrefs.serialize(
+                        sizeBytes = item.sizeBytes,
+                        dateModifiedSec = item.dateModifiedSec,
+                        fullDHash64 = computed.fullDHash64,
+                        centerDHash64 = computed.centerDHash64
+                    )
+                }
+            }
+        }
+
+        hashCachePrefs.putBatch(newCacheEntries)
+
+        val visited = BooleanArray(hashedImages.size)
+        for (i in hashedImages.indices) {
+            currentCoroutineContext().ensureActive()
             if (visited[i]) continue
-            val anchor = remainingImages[i]
+            val anchor = hashedImages[i]
             val cluster = mutableListOf(anchor)
             visited[i] = true
 
-            for (j in i + 1 until remainingImages.size) {
+            for (j in i + 1 until hashedImages.size) {
                 if (visited[j]) continue
-                val candidate = remainingImages[j]
+                val candidate = hashedImages[j]
                 val fullDist = hammingDistance(anchor.fullDHash64, candidate.fullDHash64)
                 val centerDist = hammingDistance(anchor.centerDHash64, candidate.centerDHash64)
 
@@ -98,12 +182,19 @@ object MediaScanner {
             }
         }
 
-        return groups
+        val topFolders = folderCounts.entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .filter { it.isNotEmpty() }
+            .take(12)
+
+        return ScanResult(groups = groups, detectedFolders = topFolders)
     }
 
     private fun queryImages(
         resolver: ContentResolver,
-        exclusionPrefs: FolderExclusionPrefs
+        exclusionPrefs: FolderExclusionPrefs,
+        folderCounts: MutableMap<String, Int>
     ): List<MediaItem> {
         val list = mutableListOf<MediaItem>()
         val projection = arrayOf(
@@ -113,7 +204,8 @@ object MediaScanner {
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
-            MediaStore.Images.Media.DATE_ADDED
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_MODIFIED
         )
 
         resolver.query(
@@ -130,9 +222,14 @@ object MediaScanner {
             val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
             val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
             val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val modCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
 
             while (cursor.moveToNext()) {
                 val relPath = cursor.getString(pathCol) ?: ""
+                val normalized = exclusionPrefs.normalizePath(relPath)
+                if (normalized.isNotEmpty()) {
+                    folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
+                }
                 if (exclusionPrefs.isExcluded(relPath)) continue
 
                 val id = cursor.getLong(idCol)
@@ -146,6 +243,7 @@ object MediaScanner {
                     width = cursor.getInt(widthCol),
                     height = cursor.getInt(heightCol),
                     dateAddedSec = cursor.getLong(dateCol),
+                    dateModifiedSec = cursor.getLong(modCol),
                     isVideo = false
                 )
             }
@@ -155,7 +253,8 @@ object MediaScanner {
 
     private fun queryVideos(
         resolver: ContentResolver,
-        exclusionPrefs: FolderExclusionPrefs
+        exclusionPrefs: FolderExclusionPrefs,
+        folderCounts: MutableMap<String, Int>
     ): List<MediaItem> {
         val list = mutableListOf<MediaItem>()
         val projection = arrayOf(
@@ -166,7 +265,8 @@ object MediaScanner {
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.WIDTH,
             MediaStore.Video.Media.HEIGHT,
-            MediaStore.Video.Media.DATE_ADDED
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DATE_MODIFIED
         )
 
         resolver.query(
@@ -184,9 +284,14 @@ object MediaScanner {
             val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
             val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
             val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+            val modCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
 
             while (cursor.moveToNext()) {
                 val relPath = cursor.getString(pathCol) ?: ""
+                val normalized = exclusionPrefs.normalizePath(relPath)
+                if (normalized.isNotEmpty()) {
+                    folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
+                }
                 if (exclusionPrefs.isExcluded(relPath)) continue
 
                 val id = cursor.getLong(idCol)
@@ -200,6 +305,7 @@ object MediaScanner {
                     width = cursor.getInt(widthCol),
                     height = cursor.getInt(heightCol),
                     dateAddedSec = cursor.getLong(dateCol),
+                    dateModifiedSec = cursor.getLong(modCol),
                     isVideo = true
                 )
             }
@@ -209,10 +315,20 @@ object MediaScanner {
 
     private fun computeDualDHash(resolver: ContentResolver, item: MediaItem): MediaItem? {
         return try {
+            val orientation = resolver.openInputStream(item.uri)?.use { exifStream ->
+                ExifInterface(exifStream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+
             val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
-            val bitmap = resolver.openInputStream(item.uri)?.use { stream ->
+            val rawBitmap = resolver.openInputStream(item.uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, opts)
             } ?: return null
+
+            val bitmap = applyExifOrientation(rawBitmap, orientation)
+            if (bitmap != rawBitmap) rawBitmap.recycle()
 
             val fullHash = dHash64(bitmap)
             val cropW = (bitmap.width * 0.7f).toInt().coerceAtLeast(9)
@@ -229,6 +345,19 @@ object MediaScanner {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     private fun dHash64(source: Bitmap): Long {

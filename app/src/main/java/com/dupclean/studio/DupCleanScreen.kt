@@ -1,16 +1,23 @@
 package com.dupclean.studio
 
 import android.app.Activity
+import android.app.RecoverableSecurityException
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOff
@@ -25,12 +32,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+enum class MediaFilterTab(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos"),
+    SCREENSHOTS("Screenshots")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -38,20 +54,42 @@ fun DupCleanScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val exclusionPrefs = remember { FolderExclusionPrefs(context) }
+    val hashCachePrefs = remember { HashCachePrefs(context) }
 
     var groups by remember { mutableStateOf<List<DuplicateGroup>>(emptyList()) }
-    var isScanning by remember { mutableStateOf(false) }
+    var detectedFolders by remember { mutableStateOf<List<String>>(emptyList()) }
+    var scanJob by remember { mutableStateOf<Job?>(null) }
+    var scanProgress by remember { mutableStateOf<ScanProgress?>(null) }
+    var selectedTab by remember { mutableStateOf(MediaFilterTab.ALL) }
     var comparingGroup by remember { mutableStateOf<DuplicateGroup?>(null) }
     var showExclusionSheet by remember { mutableStateOf(false) }
     var excludedFolders by remember { mutableStateOf(exclusionPrefs.getExcludedFolders().toList()) }
+    var legacyPendingUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+
+    val isScanning = scanJob?.isActive == true
 
     fun triggerScan() {
-        scope.launch {
-            isScanning = true
-            groups = withContext(Dispatchers.IO) {
-                MediaScanner.scanDuplicates(context.contentResolver, exclusionPrefs)
+        scanJob?.cancel()
+        scanJob = scope.launch {
+            try {
+                scanProgress = ScanProgress(0, 0, "Preparing scan...")
+                val result = withContext(Dispatchers.IO) {
+                    MediaScanner.scanDuplicates(
+                        resolver = context.contentResolver,
+                        exclusionPrefs = exclusionPrefs,
+                        hashCachePrefs = hashCachePrefs,
+                        onProgress = { progress ->
+                            scanProgress = progress
+                        }
+                    )
+                }
+                groups = result.groups
+                detectedFolders = result.detectedFolders
+            } catch (_: CancellationException) {
+                // Scan cancelled by user
+            } finally {
+                scanProgress = null
             }
-            isScanning = false
         }
     }
 
@@ -59,7 +97,49 @@ fun DupCleanScreen() {
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            legacyPendingUris = emptyList()
             triggerScan()
+        }
+    }
+
+    lateinit var processLegacyQueue: (List<Uri>) -> Unit
+    val legacySingleDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val remaining = legacyPendingUris.drop(1)
+        legacyPendingUris = remaining
+        if (result.resultCode == Activity.RESULT_OK && remaining.isEmpty()) {
+            triggerScan()
+        } else if (remaining.isNotEmpty()) {
+            processLegacyQueue(remaining)
+        }
+    }
+
+    processLegacyQueue = { queue ->
+        if (queue.isEmpty()) {
+            triggerScan()
+        } else {
+            val currentUri = queue.first()
+            try {
+                context.contentResolver.delete(currentUri, null, null)
+                val next = queue.drop(1)
+                legacyPendingUris = next
+                processLegacyQueue(next)
+            } catch (securityEx: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    securityEx is RecoverableSecurityException
+                ) {
+                    legacySingleDeleteLauncher.launch(
+                        IntentSenderRequest.Builder(
+                            securityEx.userAction.actionIntent.intentSender
+                        ).build()
+                    )
+                } else {
+                    val next = queue.drop(1)
+                    legacyPendingUris = next
+                    processLegacyQueue(next)
+                }
+            }
         }
     }
 
@@ -69,6 +149,9 @@ fun DupCleanScreen() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
             deleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        } else {
+            legacyPendingUris = uris
+            processLegacyQueue(uris)
         }
     }
 
@@ -93,10 +176,28 @@ fun DupCleanScreen() {
         }
     }
 
+    val filteredGroups = remember(groups, selectedTab) {
+        when (selectedTab) {
+            MediaFilterTab.ALL -> groups
+            MediaFilterTab.PHOTOS -> groups.filter { g -> g.entries.any { !it.media.isVideo } }
+            MediaFilterTab.VIDEOS -> groups.filter { g -> g.entries.any { it.media.isVideo } }
+            MediaFilterTab.SCREENSHOTS -> groups.filter { g ->
+                g.entries.any { PriorityClassifier.isScreenshotLike(it.media) }
+            }
+        }
+    }
+
+    val markedAll = remember(groups) {
+        groups.flatMap { g -> g.entries.filter { it.role == SourceRole.MARKED_DELETE } }
+    }
+    val totalReclaimableBytes = remember(markedAll) {
+        markedAll.sumOf { it.media.sizeBytes }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("DupClean Studio v3", fontWeight = FontWeight.Bold) },
+                title = { Text("DupClean Studio v3.1", fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(onClick = { showExclusionSheet = true }) {
                         Icon(Icons.Default.FolderOff, contentDescription = "Exclude Folders")
@@ -123,35 +224,76 @@ fun DupCleanScreen() {
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Groups found: ${groups.size} | Excluded folders: ${excludedFolders.size}",
+                        text = "Groups: ${groups.size} | Reclaimable: ${formatBytes(totalReclaimableBytes)} | Excluded: ${excludedFolders.size}",
                         style = MaterialTheme.typography.bodySmall
                     )
+
+                    scanProgress?.let { progress ->
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = progress.stage,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        if (progress.total > 0) {
+                            LinearProgressIndicator(
+                                progress = { progress.processed.toFloat() / progress.total.toFloat() },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+
                     Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { triggerScan() }, enabled = !isScanning) {
-                            Text(if (isScanning) "Scanning..." else "Scan Now")
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isScanning) {
+                            OutlinedButton(onClick = { scanJob?.cancel() }) {
+                                Icon(Icons.Default.Close, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Cancel Scan")
+                            }
+                        } else {
+                            Button(onClick = { triggerScan() }) {
+                                Text("Scan Now")
+                            }
                         }
                         OutlinedButton(onClick = { showExclusionSheet = true }) {
                             Text("Exclude Folders")
-                        }
-                        val markedAll = groups.flatMap { g ->
-                            g.entries.filter { it.role == SourceRole.MARKED_DELETE }
                         }
                         if (markedAll.isNotEmpty()) {
                             FilledTonalButton(onClick = { requestBatchDelete(markedAll) }) {
                                 Icon(Icons.Default.Delete, contentDescription = null)
                                 Spacer(Modifier.width(4.dp))
-                                Text("Clean (${markedAll.size})")
+                                Text("Clean (${markedAll.size} • ${formatBytes(totalReclaimableBytes)})")
                             }
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MediaFilterTab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(groups, key = { it.groupId }) { group ->
+                items(filteredGroups, key = { it.groupId }) { group ->
                     DuplicateGroupCard(
                         group = group,
                         onCompare = { comparingGroup = group },
@@ -180,6 +322,7 @@ fun DupCleanScreen() {
     if (showExclusionSheet) {
         FolderExclusionBottomSheet(
             excludedFolders = excludedFolders,
+            detectedFolders = detectedFolders,
             onAddFolder = { path ->
                 exclusionPrefs.addFolder(path)
                 excludedFolders = exclusionPrefs.getExcludedFolders().toList()
@@ -207,7 +350,7 @@ fun DuplicateGroupCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = group.matchReason,
+                    text = "${group.matchReason} (${group.entries.size})",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -256,7 +399,12 @@ fun SideBySideCompareDialog(
     onMarkDelete: (Long) -> Unit
 ) {
     val leftItem = group.entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: group.entries.first()
-    val rightItem = group.entries.firstOrNull { it.media.id != leftItem.media.id } ?: group.entries.last()
+    val rightCandidates = remember(group, leftItem) {
+        group.entries.filter { it.media.id != leftItem.media.id }.ifEmpty { listOf(group.entries.last()) }
+    }
+    var copyIndex by remember(group.groupId, rightCandidates.size) { mutableIntStateOf(0) }
+    val safeCopyIndex = copyIndex.coerceIn(0, rightCandidates.lastIndex)
+    val rightItem = rightCandidates[safeCopyIndex]
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -265,11 +413,39 @@ fun SideBySideCompareDialog(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Side-by-Side Comparison",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Side-by-Side Comparison",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (rightCandidates.size > 1) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { copyIndex = (safeCopyIndex - 1).coerceAtLeast(0) },
+                                enabled = safeCopyIndex > 0
+                            ) {
+                                Icon(Icons.Default.ChevronLeft, contentDescription = "Previous Copy")
+                            }
+                            Text(
+                                text = "Copy ${safeCopyIndex + 1} of ${rightCandidates.size}",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            IconButton(
+                                onClick = {
+                                    copyIndex = (safeCopyIndex + 1).coerceAtMost(rightCandidates.lastIndex)
+                                },
+                                enabled = safeCopyIndex < rightCandidates.lastIndex
+                            ) {
+                                Icon(Icons.Default.ChevronRight, contentDescription = "Next Copy")
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -362,12 +538,16 @@ fun SideBySideCompareDialog(
 @Composable
 fun FolderExclusionBottomSheet(
     excludedFolders: List<String>,
+    detectedFolders: List<String>,
     onAddFolder: (String) -> Unit,
     onRemoveFolder: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var customPath by remember { mutableStateOf("") }
-    val presets = listOf("DCIM/Camera", "Pictures/WhatsApp Images", "Pictures/Instagram")
+    val defaultPresets = listOf("DCIM/Camera", "Pictures/WhatsApp Images", "Pictures/Instagram")
+    val suggestions = remember(detectedFolders) {
+        (detectedFolders + defaultPresets).distinct().take(10)
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -381,15 +561,27 @@ fun FolderExclusionBottomSheet(
                 fontWeight = FontWeight.Bold
             )
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                presets.forEach { preset ->
-                    AssistChip(
-                        onClick = { onAddFolder(preset) },
-                        label = { Text(preset) }
+            Text(
+                text = "Detected & Suggested Folders",
+                style = MaterialTheme.typography.labelMedium
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                suggestions.forEach { folder ->
+                    val isExcluded = excludedFolders.contains(folder)
+                    FilterChip(
+                        selected = isExcluded,
+                        onClick = {
+                            if (isExcluded) onRemoveFolder(folder) else onAddFolder(folder)
+                        },
+                        label = { Text(folder) }
                     )
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -433,8 +625,12 @@ fun FolderExclusionBottomSheet(
 private fun formatBytes(bytes: Long): String {
     val kb = bytes / 1024.0
     val mb = kb / 1024.0
-    return if (mb >= 1.0) String.format(Locale.US, "%.2f MB", mb)
-    else String.format(Locale.US, "%.1f KB", kb)
+    val gb = mb / 1024.0
+    return when {
+        gb >= 1.0 -> String.format(Locale.US, "%.2f GB", gb)
+        mb >= 1.0 -> String.format(Locale.US, "%.2f MB", mb)
+        else -> String.format(Locale.US, "%.1f KB", kb)
+    }
 }
 
 private fun formatTimestamp(epochSec: Long): String {

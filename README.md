@@ -1,18 +1,20 @@
-# DupClean Studio v3 (Kotlin + Jetpack Compose)
+# DupClean Studio v3.1 (Kotlin + Jetpack Compose)
 
 Android media duplicate and screenshot cleaner built with Kotlin and Jetpack Compose.
 
-## Version Progression (v2 and v3)
+## Version Progression (v2, v3, v3.1)
 
 - **v2 (`DupCleanStudio-Kotlin-v2.zip`):** Added automatic source priority classification so Instagram, Saved, and Camera originals are marked as `ORIG / KEEP` while Screenshot and Screen Recording duplicates are marked for deletion, even when a screenshot was captured earlier.
 - **v3 (`DupCleanStudio-Kotlin-v3.zip`):** Added side-by-side visual comparison (`SideBySideCompareDialog` with `ContentScale.Fit`, resolution, byte size, duration, date/time, folder path, and instant `Make This Orig` / `Marked Delete` controls) plus persistent folder exclusions (`FolderExclusionBottomSheet` via `SharedPreferences`).
+- **v3.1 (`DupCleanStudio-Kotlin-v3.1.zip`):** Added video duration clustering precision (`abs(durationA - durationB) <= 500ms` within exact byte-size buckets), EXIF orientation normalization before dual 64-bit dHash computation, local persistent hash cache (`HashCachePrefs`), Android 8–10 delete fallback (`RecoverableSecurityException` and legacy `ContentResolver.delete`), live scan progress with cancel support, filter tabs (`All`, `Photos`, `Videos`, `Screenshots`), reclaimable storage counter, detected folder suggestions in `FolderExclusionBottomSheet`, and multi-copy pagination inside `SideBySideCompareDialog`.
 
 ## Project Structure
 
-- `app/build.gradle.kts` — Application build configuration (`versionCode = 4`, `versionName = "3.0.0"`, Compose BOM).
+- `app/build.gradle.kts` — Application build configuration (`versionCode = 5`, `versionName = "3.1.0"`, `androidx.exifinterface`, Compose BOM).
 - `app/src/main/AndroidManifest.xml` — Media and legacy storage permissions.
-- `app/src/main/java/com/dupclean/studio/MainActivity.kt` — Activity entry point and permission request flow.
+- `app/src/main/java/com/dupclean/studio/MainActivity.kt` — Activity entry point and runtime permission request flow.
 - `app/src/main/java/com/dupclean/studio/PriorityClassifier.kt` — Original vs Screenshot/Screen Recording ranking rules.
 - `app/src/main/java/com/dupclean/studio/FolderExclusionPrefs.kt` — Persistent folder exclusion storage using `SharedPreferences`.
-- `app/src/main/java/com/dupclean/studio/MediaScanner.kt` — MediaStore scanner, byte-size/duration checks, and dual 64-bit perceptual difference hashing (`fullDHash64` + `centerDHash64`).
-- `app/src/main/java/com/dupclean/studio/DupCleanScreen.kt` — Compose UI, group cards, `SideBySideCompareDialog`, and `FolderExclusionBottomSheet`.
+- `app/src/main/java/com/dupclean/studio/HashCachePrefs.kt` — Persistent perceptual hash cache keyed by media ID, modified timestamp, and byte size.
+- `app/src/main/java/com/dupclean/studio/MediaScanner.kt` — MediaStore scanner, exact byte-size + duration tolerance matching, EXIF-corrected dual 64-bit perceptual difference hashing (`fullDHash64` + `centerDHash64`), and progress callbacks.
+- `app/src/main/java/com/dupclean/studio/DupCleanScreen.kt` — Compose UI, filter chips, reclaimable storage counter, scan progress/cancel bar, multi-copy `SideBySideCompareDialog`, and `FolderExclusionBottomSheet` with detected folder suggestions.
