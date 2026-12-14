@@ -15,11 +15,9 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +41,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,9 +59,12 @@ import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
+import coil.size.Size
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -75,6 +78,11 @@ enum class MediaFilterTab(val label: String) {
     SCREENSHOTS("Screenshots")
 }
 
+private data class DeletionSummary(
+    val deletedCount: Int,
+    val reclaimedBytes: Long
+)
+
 @Composable
 fun rememberMediaImageLoader(): ImageLoader {
     val context = LocalContext.current
@@ -83,7 +91,7 @@ fun rememberMediaImageLoader(): ImageLoader {
             .components {
                 add(VideoFrameDecoder.Factory())
             }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
 }
@@ -96,7 +104,6 @@ fun DupCleanScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
     val exclusionPrefs = remember { FolderExclusionPrefs(context) }
     val hashCachePrefs = remember { HashCachePrefs(context) }
     val mediaImageLoader = rememberMediaImageLoader()
@@ -112,7 +119,13 @@ fun DupCleanScreen(
     var fullScreenPreviewItem by remember { mutableStateOf<MediaItem?>(null) }
     var showExclusionSheet by remember { mutableStateOf(false) }
     var excludedFolders by remember { mutableStateOf(exclusionPrefs.getExcludedFolders().toList()) }
-    var legacyPendingUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var legacyPendingEntries by remember { mutableStateOf<List<DuplicateEntry>>(emptyList()) }
+    var pendingDeleteBatch by remember { mutableStateOf<List<DuplicateEntry>>(emptyList()) }
+    var legacyDeletedCount by remember { mutableIntStateOf(0) }
+    var legacyReclaimedBytes by remember { mutableLongStateOf(0L) }
+    var deletionSummary by remember { mutableStateOf<DeletionSummary?>(null) }
+    var activeSyncedGroupId by remember { mutableStateOf<String?>(null) }
+    var syncHoldToken by remember { mutableLongStateOf(0L) }
 
     val isScanning = scanJob?.isActive == true
 
@@ -125,7 +138,11 @@ fun DupCleanScreen(
         )).distinct().take(6)
     }
 
-    fun triggerScan() {
+    fun triggerScan(clearSummary: Boolean = true) {
+        activeSyncedGroupId = null
+        if (clearSummary) {
+            deletionSummary = null
+        }
         scanJob?.cancel()
         scanJob = scope.launch {
             try {
@@ -154,47 +171,79 @@ fun DupCleanScreen(
     val deleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            legacyPendingUris = emptyList()
-            triggerScan()
+        val batch = pendingDeleteBatch
+        pendingDeleteBatch = emptyList()
+        if (result.resultCode == Activity.RESULT_OK && batch.isNotEmpty()) {
+            val reclaimed = batch.sumOf { it.media.sizeBytes }
+            val deletedIds = batch.map { it.media.id }.toSet()
+            groups = groups.mapNotNull { g ->
+                val remaining = g.entries.filterNot { it.media.id in deletedIds }
+                if (remaining.size >= 2) g.copy(entries = remaining) else null
+            }
+            deletionSummary = DeletionSummary(
+                deletedCount = batch.size,
+                reclaimedBytes = reclaimed
+            )
+            triggerScan(clearSummary = false)
         }
     }
 
-    lateinit var processLegacyQueue: (List<Uri>) -> Unit
+    lateinit var processLegacyQueue: (List<DuplicateEntry>) -> Unit
     val legacySingleDeleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val remaining = legacyPendingUris.drop(1)
-        legacyPendingUris = remaining
-        if (result.resultCode == Activity.RESULT_OK && remaining.isEmpty()) {
-            triggerScan()
-        } else if (remaining.isNotEmpty()) {
+        val current = legacyPendingEntries.firstOrNull()
+        val remaining = legacyPendingEntries.drop(1)
+        legacyPendingEntries = remaining
+        if (result.resultCode == Activity.RESULT_OK && current != null) {
+            legacyDeletedCount += 1
+            legacyReclaimedBytes += current.media.sizeBytes
+        }
+        if (remaining.isEmpty()) {
+            if (legacyDeletedCount > 0) {
+                deletionSummary = DeletionSummary(
+                    deletedCount = legacyDeletedCount,
+                    reclaimedBytes = legacyReclaimedBytes
+                )
+            }
+            triggerScan(clearSummary = false)
+        } else {
             processLegacyQueue(remaining)
         }
     }
 
     processLegacyQueue = { queue ->
         if (queue.isEmpty()) {
-            triggerScan()
+            if (legacyDeletedCount > 0) {
+                deletionSummary = DeletionSummary(
+                    deletedCount = legacyDeletedCount,
+                    reclaimedBytes = legacyReclaimedBytes
+                )
+            }
+            triggerScan(clearSummary = false)
         } else {
-            val currentUri = queue.first()
+            val current = queue.first()
+            val next = queue.drop(1)
             try {
-                context.contentResolver.delete(currentUri, null, null)
-                val next = queue.drop(1)
-                legacyPendingUris = next
+                val removedRows = context.contentResolver.delete(current.media.uri, null, null)
+                if (removedRows > 0) {
+                    legacyDeletedCount += 1
+                    legacyReclaimedBytes += current.media.sizeBytes
+                }
+                legacyPendingEntries = next
                 processLegacyQueue(next)
             } catch (securityEx: SecurityException) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                     securityEx is RecoverableSecurityException
                 ) {
+                    legacyPendingEntries = queue
                     legacySingleDeleteLauncher.launch(
                         IntentSenderRequest.Builder(
                             securityEx.userAction.actionIntent.intentSender
                         ).build()
                     )
                 } else {
-                    val next = queue.drop(1)
-                    legacyPendingUris = next
+                    legacyPendingEntries = next
                     processLegacyQueue(next)
                 }
             }
@@ -202,35 +251,90 @@ fun DupCleanScreen(
     }
 
     fun requestBatchDelete(targetEntries: List<DuplicateEntry>) {
+        if (targetEntries.isEmpty()) return
         val uris = targetEntries.map { it.media.uri }
-        if (uris.isEmpty()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            pendingDeleteBatch = targetEntries
             val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, uris)
             deleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
         } else {
-            legacyPendingUris = uris
-            processLegacyQueue(uris)
+            legacyDeletedCount = 0
+            legacyReclaimedBytes = 0L
+            legacyPendingEntries = targetEntries
+            processLegacyQueue(targetEntries)
         }
     }
 
-    fun applyRoleSelection(groupId: String, mediaId: Long, selectedRole: SourceRole) {
+    fun updateGroupEntries(groupId: String, transform: (List<DuplicateEntry>) -> List<DuplicateEntry>) {
         groups = groups.map { g ->
             if (g.groupId != groupId) g
             else {
-                val updatedEntries = g.entries.map { entry ->
-                    when {
-                        entry.media.id == mediaId -> entry.copy(role = selectedRole)
-                        selectedRole == SourceRole.ORIG_KEEP && entry.role == SourceRole.ORIG_KEEP ->
-                            entry.copy(role = SourceRole.MARKED_DELETE)
-                        else -> entry
-                    }
-                }
-                val updatedGroup = g.copy(entries = updatedEntries)
+                val updatedGroup = g.copy(entries = transform(g.entries))
                 if (comparingGroup?.groupId == groupId) {
                     comparingGroup = updatedGroup
                 }
                 updatedGroup
             }
+        }
+    }
+
+    fun toggleDeleteSelection(groupId: String, mediaId: Long) {
+        updateGroupEntries(groupId) { entries ->
+            entries.map { entry ->
+                if (entry.media.id != mediaId) entry
+                else {
+                    val nextRole = if (entry.role == SourceRole.MARKED_DELETE) {
+                        SourceRole.UNMARKED
+                    } else {
+                        SourceRole.MARKED_DELETE
+                    }
+                    entry.copy(role = nextRole)
+                }
+            }
+        }
+    }
+
+    fun setEntryRole(groupId: String, mediaId: Long, targetRole: SourceRole) {
+        updateGroupEntries(groupId) { entries ->
+            entries.map { entry ->
+                when {
+                    entry.media.id == mediaId -> entry.copy(role = targetRole)
+                    targetRole == SourceRole.ORIG_KEEP && entry.role == SourceRole.ORIG_KEEP ->
+                        entry.copy(role = SourceRole.MARKED_DELETE)
+                    else -> entry
+                }
+            }
+        }
+    }
+
+    fun unselectAllInGroup(groupId: String) {
+        updateGroupEntries(groupId) { entries ->
+            entries.map { entry ->
+                if (entry.role == SourceRole.MARKED_DELETE) {
+                    entry.copy(role = SourceRole.UNMARKED)
+                } else {
+                    entry
+                }
+            }
+        }
+    }
+
+    fun markAllDuplicatesInGroup(groupId: String) {
+        updateGroupEntries(groupId) { entries ->
+            val keepEntry = entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: entries.first()
+            entries.map { entry ->
+                if (entry.media.id == keepEntry.media.id) {
+                    entry.copy(role = SourceRole.ORIG_KEEP)
+                } else {
+                    entry.copy(role = SourceRole.MARKED_DELETE)
+                }
+            }
+        }
+    }
+
+    fun resetGroupRoles(groupId: String) {
+        updateGroupEntries(groupId) { entries ->
+            PriorityClassifier.assignRoles(entries.map { it.media })
         }
     }
 
@@ -245,17 +349,12 @@ fun DupCleanScreen(
         }
     }
 
-    // Track which groupIds are currently visible on screen so videos auto-play in sync
-    // and immediately pause + reset to 0 when scrolled off screen!
-    val visibleGroupIds by remember(listState) {
-        derivedStateOf {
-            listState.layoutInfo.visibleItemsInfo
-                .mapNotNull { it.key as? String }
-                .toSet()
+    val isOverlayOpen = comparingGroup != null || fullScreenPreviewItem != null
+    LaunchedEffect(isOverlayOpen) {
+        if (isOverlayOpen) {
+            activeSyncedGroupId = null
         }
     }
-
-    val isOverlayOpen = comparingGroup != null || fullScreenPreviewItem != null
 
     val markedAll = remember(groups) {
         groups.flatMap { g -> g.entries.filter { it.role == SourceRole.MARKED_DELETE } }
@@ -318,193 +417,256 @@ fun DupCleanScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(innerPadding)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            item(key = "compact_scan_controls") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (isScanning) {
-                                OutlinedButton(
-                                    onClick = { scanJob?.cancel() },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Cancel", fontSize = 11.sp)
-                                }
-                            } else {
-                                Button(
-                                    onClick = { triggerScan() },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) {
-                                    Text("Scan Now", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isScanning) {
                             OutlinedButton(
-                                onClick = { showExclusionSheet = true },
+                                onClick = { scanJob?.cancel() },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
-                                Text("Exclusions (${excludedFolders.size})", fontSize = 11.sp)
+                                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Cancel", fontSize = 11.sp)
                             }
-
-                            if (markedAll.isNotEmpty()) {
-                                FilledTonalButton(
-                                    onClick = { requestBatchDelete(markedAll) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(30.dp)
-                                ) {
-                                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Clean (${markedAll.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
+                        } else {
+                            Button(
+                                onClick = { triggerScan() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Scan Now", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
 
-                        Spacer(Modifier.height(5.dp))
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        OutlinedButton(
+                            onClick = { showExclusionSheet = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
                         ) {
-                            FilterChip(
-                                selected = screenshotsOnlyMode,
-                                onClick = { screenshotsOnlyMode = !screenshotsOnlyMode },
-                                label = { Text("Screenshots Only", fontSize = 10.sp) },
-                                modifier = Modifier.height(26.dp)
-                            )
-                            quickExclusionSuggestions.forEach { folder ->
-                                val isExcluded = excludedFolders.contains(folder)
-                                FilterChip(
-                                    selected = isExcluded,
-                                    onClick = {
-                                        if (isExcluded) {
-                                            exclusionPrefs.removeFolder(folder)
-                                        } else {
-                                            exclusionPrefs.addFolder(folder)
-                                        }
-                                        excludedFolders = exclusionPrefs.getExcludedFolders().toList()
-                                    },
-                                    label = {
-                                        Text(
-                                            text = if (isExcluded) "Skipped: $folder" else "Skip $folder",
-                                            fontSize = 10.sp
-                                        )
-                                    },
-                                    modifier = Modifier.height(26.dp)
-                                )
-                            }
+                            Text("Exclusions (${excludedFolders.size})", fontSize = 11.sp)
                         }
 
-                        scanProgress?.let { progress ->
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = progress.stage,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(3.dp))
-                            if (progress.total > 0) {
-                                LinearProgressIndicator(
-                                    progress = { progress.processed.toFloat() / progress.total.toFloat() },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(3.dp)
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(3.dp)
-                                )
-                            }
-                        }
-
-                        scanStats?.let { stats ->
-                            if (!isScanning) {
-                                Spacer(Modifier.height(6.dp))
-                                Surface(
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
-                                        Text(
-                                            text = "Photos: ${stats.totalQueriedImages} • Videos: ${stats.totalQueriedVideos} • Skipped: ${stats.excludedSkippedCount}",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            lineHeight = 13.sp
-                                        )
-                                        Text(
-                                            text = "Exact: ${stats.exactMatchedCount} • Visual Hashed: ${stats.visualHashedCount} • Groups: ${groups.size} • Reclaim: ${markedAll.size} (${formatBytes(totalReclaimableBytes)})",
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            lineHeight = 13.sp
-                                        )
-                                    }
-                                }
+                        if (markedAll.isNotEmpty()) {
+                            FilledTonalButton(
+                                onClick = { requestBatchDelete(markedAll) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Clean (${markedAll.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
-                }
-            }
 
-            item(key = "filter_tabs_row") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    MediaFilterTab.entries.forEach { tab ->
+                    Spacer(Modifier.height(5.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         FilterChip(
-                            selected = selectedTab == tab,
-                            onClick = { selectedTab = tab },
-                            label = { Text(tab.label, fontSize = 11.sp) },
+                            selected = screenshotsOnlyMode,
+                            onClick = { screenshotsOnlyMode = !screenshotsOnlyMode },
+                            label = { Text("Screenshots Only", fontSize = 10.sp) },
                             modifier = Modifier.height(26.dp)
                         )
+                        quickExclusionSuggestions.forEach { folder ->
+                            val isExcluded = excludedFolders.contains(folder)
+                            FilterChip(
+                                selected = isExcluded,
+                                onClick = {
+                                    if (isExcluded) {
+                                        exclusionPrefs.removeFolder(folder)
+                                    } else {
+                                        exclusionPrefs.addFolder(folder)
+                                    }
+                                    excludedFolders = exclusionPrefs.getExcludedFolders().toList()
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isExcluded) "Skipped: $folder" else "Skip $folder",
+                                        fontSize = 10.sp
+                                    )
+                                },
+                                modifier = Modifier.height(26.dp)
+                            )
+                        }
+                    }
+
+                    deletionSummary?.let { summary ->
+                        if (!isScanning) {
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Cleaned ${summary.deletedCount} items • Reclaimed ${formatBytes(summary.reclaimedBytes)}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "Dismiss",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .clickableSafe { deletionSummary = null }
+                                            .padding(start = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    scanProgress?.let { progress ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = progress.stage,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        if (progress.total > 0) {
+                            LinearProgressIndicator(
+                                progress = { progress.processed.toFloat() / progress.total.toFloat() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                            )
+                        }
+                    }
+
+                    scanStats?.let { stats ->
+                        if (!isScanning) {
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                    Text(
+                                        text = "Photos: ${stats.totalQueriedImages} • Videos: ${stats.totalQueriedVideos} • Skipped: ${stats.excludedSkippedCount}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        lineHeight = 13.sp
+                                    )
+                                    Text(
+                                        text = "Exact: ${stats.exactMatchedCount} • Visual Hashed: ${stats.visualHashedCount} • Groups: ${groups.size} • Reclaim: ${markedAll.size} (${formatBytes(totalReclaimableBytes)})",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        lineHeight = 13.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            items(filteredGroups, key = { it.groupId }) { group ->
-                val isGroupVisibleOnScreen = !isOverlayOpen && (group.groupId in visibleGroupIds)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MediaFilterTab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        label = { Text(tab.label, fontSize = 11.sp) },
+                        modifier = Modifier.height(26.dp)
+                    )
+                }
+            }
 
-                VisualDuplicateGroupCard(
-                    group = group,
-                    isGroupVisible = isGroupVisibleOnScreen,
-                    imageLoader = mediaImageLoader,
-                    onCompare = { comparingGroup = group },
-                    onOpenFullScreen = { media -> fullScreenPreviewItem = media },
-                    onSelectOriginal = { targetId ->
-                        applyRoleSelection(group.groupId, targetId, SourceRole.ORIG_KEEP)
-                    }
-                )
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filteredGroups, key = { it.groupId }) { group ->
+                    val isGroupSyncPlaying = !isOverlayOpen && (activeSyncedGroupId == group.groupId)
+
+                    VisualDuplicateGroupCard(
+                        group = group,
+                        isGroupSyncPlaying = isGroupSyncPlaying,
+                        syncToken = if (isGroupSyncPlaying) syncHoldToken else 0L,
+                        imageLoader = mediaImageLoader,
+                        onCompare = {
+                            activeSyncedGroupId = null
+                            comparingGroup = group
+                        },
+                        onOpenFullScreen = { media ->
+                            activeSyncedGroupId = null
+                            fullScreenPreviewItem = media
+                        },
+                        onHoldSyncChange = { holding ->
+                            if (holding) {
+                                syncHoldToken = System.nanoTime()
+                                activeSyncedGroupId = group.groupId
+                            } else if (activeSyncedGroupId == group.groupId) {
+                                activeSyncedGroupId = null
+                            }
+                        },
+                        onToggleDeleteItem = { targetId ->
+                            toggleDeleteSelection(group.groupId, targetId)
+                        },
+                        onUnselectAll = {
+                            unselectAllInGroup(group.groupId)
+                        },
+                        onMarkAllDuplicates = {
+                            markAllDuplicatesInGroup(group.groupId)
+                        },
+                        onResetRoles = {
+                            resetGroupRoles(group.groupId)
+                        }
+                    )
+                }
             }
         }
     }
@@ -516,10 +678,13 @@ fun DupCleanScreen(
             onDismiss = { comparingGroup = null },
             onOpenFullScreen = { media -> fullScreenPreviewItem = media },
             onMakeOriginal = { selectedId ->
-                applyRoleSelection(activeGroup.groupId, selectedId, SourceRole.ORIG_KEEP)
+                setEntryRole(activeGroup.groupId, selectedId, SourceRole.ORIG_KEEP)
+            },
+            onUnselectItem = { selectedId ->
+                setEntryRole(activeGroup.groupId, selectedId, SourceRole.UNMARKED)
             },
             onMarkDelete = { selectedId ->
-                applyRoleSelection(activeGroup.groupId, selectedId, SourceRole.MARKED_DELETE)
+                setEntryRole(activeGroup.groupId, selectedId, SourceRole.MARKED_DELETE)
             }
         )
     }
@@ -549,16 +714,25 @@ fun DupCleanScreen(
     }
 }
 
+private fun Modifier.clickableSafe(onClick: () -> Unit): Modifier =
+    this.pointerInput(onClick) {
+        detectTapGestures(onTap = { onClick() })
+    }
+
 @Composable
 fun VisualDuplicateGroupCard(
     group: DuplicateGroup,
-    isGroupVisible: Boolean,
+    isGroupSyncPlaying: Boolean,
+    syncToken: Long,
     imageLoader: ImageLoader,
     onCompare: () -> Unit,
     onOpenFullScreen: (MediaItem) -> Unit,
-    onSelectOriginal: (Long) -> Unit
+    onHoldSyncChange: (Boolean) -> Unit,
+    onToggleDeleteItem: (Long) -> Unit,
+    onUnselectAll: () -> Unit,
+    onMarkAllDuplicates: () -> Unit,
+    onResetRoles: () -> Unit
 ) {
-    // Fixed ORIG/KEEP on the left; hierarchical duplicates on the right
     val origEntry = remember(group.entries) {
         group.entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: group.entries.first()
     }
@@ -571,107 +745,153 @@ fun VisualDuplicateGroupCard(
                     .thenByDescending { it.media.dateAddedSec }
             )
     }
-    val syncPlaybackEpoch = remember(isGroupVisible) {
-        if (isGroupVisible) System.nanoTime() else 0L
+    val markedInGroupCount = remember(group.entries) {
+        group.entries.count { it.role == SourceRole.MARKED_DELETE }
     }
 
     OutlinedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp)
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(6.dp)
+                .padding(6.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            if (duplicateEntries.size <= 1) {
-                // 2 items total: side-by-side 50/50 split with Compare button right in the center
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    VisualMediaGridTile(
-                        entry = origEntry,
-                        rankBadge = "ORIG",
-                        imageLoader = imageLoader,
-                        isKeep = true,
-                        isAutoPlaying = isGroupVisible,
-                        syncToken = syncPlaybackEpoch,
-                        onOpenFullScreen = { onOpenFullScreen(origEntry.media) },
-                        onToggleRole = { onSelectOriginal(origEntry.media.id) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    duplicateEntries.firstOrNull()?.let { dupEntry ->
-                        VisualMediaGridTile(
-                            entry = dupEntry,
-                            rankBadge = "#1",
-                            imageLoader = imageLoader,
-                            isKeep = false,
-                            isAutoPlaying = isGroupVisible,
-                            syncToken = syncPlaybackEpoch,
-                            onOpenFullScreen = { onOpenFullScreen(dupEntry.media) },
-                            onToggleRole = { onSelectOriginal(dupEntry.media.id) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                // Single centered Compare badge between the two items
-                CenterComparePill(
-                    totalCount = group.entries.size,
-                    onClick = onCompare,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-            } else {
-                // 3+ items: Fixed ORIG/KEEP pinned on left, horizontal scrollable ranked duplicates on right
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VisualMediaGridTile(
-                        entry = origEntry,
-                        rankBadge = "ORIG",
-                        imageLoader = imageLoader,
-                        isKeep = true,
-                        isAutoPlaying = isGroupVisible,
-                        syncToken = syncPlaybackEpoch,
-                        onOpenFullScreen = { onOpenFullScreen(origEntry.media) },
-                        onToggleRole = { onSelectOriginal(origEntry.media.id) },
-                        modifier = Modifier.weight(0.46f)
-                    )
-
-                    LazyRow(
-                        modifier = Modifier.weight(0.54f),
+            Box(modifier = Modifier.fillMaxWidth()) {
+                if (duplicateEntries.size <= 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        itemsIndexed(
-                            items = duplicateEntries,
-                            key = { _, item -> item.media.id }
-                        ) { index, dupEntry ->
+                        VisualMediaGridTile(
+                            entry = origEntry,
+                            rankBadge = "ORIG",
+                            imageLoader = imageLoader,
+                            isSyncPlaying = isGroupSyncPlaying,
+                            syncToken = syncToken,
+                            onTapPreview = { onOpenFullScreen(origEntry.media) },
+                            onHoldSyncChange = onHoldSyncChange,
+                            onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        duplicateEntries.firstOrNull()?.let { dupEntry ->
                             VisualMediaGridTile(
                                 entry = dupEntry,
-                                rankBadge = "#${index + 1}",
+                                rankBadge = "#1",
                                 imageLoader = imageLoader,
-                                isKeep = false,
-                                isAutoPlaying = isGroupVisible,
-                                syncToken = syncPlaybackEpoch,
-                                onOpenFullScreen = { onOpenFullScreen(dupEntry.media) },
-                                onToggleRole = { onSelectOriginal(dupEntry.media.id) },
-                                modifier = Modifier.width(156.dp)
+                                isSyncPlaying = isGroupSyncPlaying,
+                                syncToken = syncToken,
+                                onTapPreview = { onOpenFullScreen(dupEntry.media) },
+                                onHoldSyncChange = onHoldSyncChange,
+                                onToggleDelete = { onToggleDeleteItem(dupEntry.media.id) },
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
-                }
 
-                // Single centered Compare pill right on the divider between fixed ORIG and scrollable duplicates
-                CenterComparePill(
-                    totalCount = group.entries.size,
-                    onClick = onCompare,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 132.dp)
-                )
+                    CenterComparePill(
+                        totalCount = group.entries.size,
+                        onClick = onCompare,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VisualMediaGridTile(
+                            entry = origEntry,
+                            rankBadge = "ORIG",
+                            imageLoader = imageLoader,
+                            isSyncPlaying = isGroupSyncPlaying,
+                            syncToken = syncToken,
+                            onTapPreview = { onOpenFullScreen(origEntry.media) },
+                            onHoldSyncChange = onHoldSyncChange,
+                            onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
+                            modifier = Modifier.weight(0.46f)
+                        )
+
+                        LazyRow(
+                            modifier = Modifier.weight(0.54f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(
+                                items = duplicateEntries,
+                                key = { _, item -> item.media.id }
+                            ) { index, dupEntry ->
+                                VisualMediaGridTile(
+                                    entry = dupEntry,
+                                    rankBadge = "#${index + 1}",
+                                    imageLoader = imageLoader,
+                                    isSyncPlaying = isGroupSyncPlaying,
+                                    syncToken = syncToken,
+                                    onTapPreview = { onOpenFullScreen(dupEntry.media) },
+                                    onHoldSyncChange = onHoldSyncChange,
+                                    onToggleDelete = { onToggleDeleteItem(dupEntry.media.id) },
+                                    modifier = Modifier.width(156.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    CenterComparePill(
+                        totalCount = group.entries.size,
+                        onClick = onCompare,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 132.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = onMarkAllDuplicates,
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "Mark All Dups (${duplicateEntries.size})",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+                if (markedInGroupCount > 0) {
+                    Surface(
+                        onClick = onUnselectAll,
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "Unselect All ($markedInGroupCount)",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                Surface(
+                    onClick = onResetRoles,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = "Reset Priority",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
     }
@@ -717,148 +937,220 @@ fun VisualMediaGridTile(
     entry: DuplicateEntry,
     rankBadge: String,
     imageLoader: ImageLoader,
-    isKeep: Boolean,
-    isAutoPlaying: Boolean,
+    isSyncPlaying: Boolean,
     syncToken: Long,
-    onOpenFullScreen: () -> Unit,
-    onToggleRole: () -> Unit,
+    onTapPreview: () -> Unit,
+    onHoldSyncChange: (Boolean) -> Unit,
+    onToggleDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val baseConfig = LocalViewConfiguration.current
+    val holdTriggerMs = 550L
+    val customViewConfig = remember(baseConfig) {
+        object : ViewConfiguration {
+            override val longPressTimeoutMillis: Long = holdTriggerMs
+            override val doubleTapTimeoutMillis: Long = baseConfig.doubleTapTimeoutMillis
+            override val doubleTapMinTimeMillis: Long = baseConfig.doubleTapMinTimeMillis
+            override val touchSlop: Float = baseConfig.touchSlop
+            override val minimumFlingVelocity: Float = baseConfig.minimumFlingVelocity
+            override val maximumFlingVelocity: Float = baseConfig.maximumFlingVelocity
+        }
+    }
     val media = entry.media
+    val isMarkedForDelete = entry.role == SourceRole.MARKED_DELETE
+    val isOrigKeep = entry.role == SourceRole.ORIG_KEEP
 
     val request = remember(media.uri, media.isVideo) {
         ImageRequest.Builder(context)
             .data(media.uri)
+            .size(Size(320, 360))
             .apply {
                 if (media.isVideo) {
-                    videoFrameMillis(1000L)
+                    videoFrameMillis(500L)
                 }
             }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
-            width = if (isKeep) 2.dp else 1.dp,
-            color = if (isKeep) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+            width = when {
+                isMarkedForDelete -> 2.dp
+                isOrigKeep -> 2.dp
+                else -> 1.dp
+            },
+            color = when {
+                isMarkedForDelete -> MaterialTheme.colorScheme.error
+                isOrigKeep -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
         ),
         modifier = modifier
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(178.dp)
-                .background(Color(0xFF14141A))
-                .pointerInput(media.id) {
-                    detectTapGestures(
-                        onTap = { onOpenFullScreen() },
-                        onLongPress = { onOpenFullScreen() }
-                    )
-                }
-        ) {
-            // Always show underlying first frame so there is never a blank surface while ExoPlayer buffers
-            AsyncImage(
-                model = request,
-                imageLoader = imageLoader,
-                contentDescription = media.displayName,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-
-            // Synced auto-play video overlay when visible on screen; auto-pauses & resets to 0 when scrolled away
-            if (media.isVideo && isAutoPlaying) {
-                SyncedAutoPlayVideoSurface(
-                    uri = media.uri,
-                    isPlaying = true,
-                    syncToken = syncToken,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-
-            // Top-left KEEP / DEL action pill + hierarchy rank (#1, #2, ...)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(5.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    onClick = onToggleRole,
-                    color = if (isKeep) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.72f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = if (isKeep) "KEEP" else "DEL $rankBadge",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isKeep) MaterialTheme.colorScheme.onPrimary else Color.White,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
-                }
-            }
-
-            // Top-right Fullscreen expand icon
-            Surface(
-                onClick = onOpenFullScreen,
-                color = Color.Black.copy(alpha = 0.55f),
-                shape = CircleShape,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(5.dp)
-                    .size(24.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Fullscreen,
-                    contentDescription = "Expand",
-                    tint = Color.White,
-                    modifier = Modifier.padding(4.dp)
-                )
-            }
-
-            // Bottom subtle gradient overlay with compact metadata
+        CompositionLocalProvider(LocalViewConfiguration provides customViewConfig) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
-                        )
-                    )
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
-            ) {
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "${media.width}x${media.height} • ${formatBytes(media.sizeBytes)}",
-                            fontSize = 10.sp,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (media.isVideo) {
-                            Text(
-                                text = formatDuration(media.durationMs),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
+                    .height(178.dp)
+                    .background(Color(0xFF14141A))
+                    .pointerInput(media.id, media.isVideo) {
+                        coroutineScope {
+                            detectTapGestures(
+                                onTap = {
+                                    onHoldSyncChange(false)
+                                    onTapPreview()
+                                },
+                                onPress = {
+                                    if (!media.isVideo) {
+                                        tryAwaitRelease()
+                                        return@detectTapGestures
+                                    }
+                                    var triggered = false
+                                    val holdJob = launch {
+                                        delay(holdTriggerMs)
+                                        triggered = true
+                                        onHoldSyncChange(true)
+                                    }
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        holdJob.cancel()
+                                        if (triggered) {
+                                            onHoldSyncChange(false)
+                                        }
+                                    }
+                                }
                             )
                         }
                     }
-                    Text(
-                        text = media.relativePath.ifEmpty { media.displayName },
-                        fontSize = 9.sp,
-                        color = Color.LightGray,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+            ) {
+                AsyncImage(
+                    model = request,
+                    imageLoader = imageLoader,
+                    contentDescription = media.displayName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (media.isVideo && isSyncPlaying) {
+                    SyncedAutoPlayVideoSurface(
+                        uri = media.uri,
+                        isPlaying = true,
+                        syncToken = syncToken,
+                        muted = true,
+                        modifier = Modifier.fillMaxSize()
                     )
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(5.dp),
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 6.dp)
+                    ) {
+                        Text(
+                            text = "Muted Sync",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        onClick = onToggleDelete,
+                        color = when {
+                            isMarkedForDelete -> MaterialTheme.colorScheme.error
+                            isOrigKeep -> MaterialTheme.colorScheme.primary
+                            else -> Color.Black.copy(alpha = 0.72f)
+                        },
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                isMarkedForDelete -> "DEL $rankBadge"
+                                isOrigKeep -> "KEEP ORIG"
+                                else -> "KEPT $rankBadge"
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = when {
+                                isMarkedForDelete -> MaterialTheme.colorScheme.onError
+                                isOrigKeep -> MaterialTheme.colorScheme.onPrimary
+                                else -> Color.White
+                            },
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onTapPreview,
+                    color = Color.Black.copy(alpha = 0.55f),
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Fullscreen,
+                        contentDescription = "Expand",
+                        tint = Color.White,
+                        modifier = Modifier.padding(4.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                            )
+                        )
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${media.width}x${media.height} • ${formatBytes(media.sizeBytes)}",
+                                fontSize = 10.sp,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (media.isVideo) {
+                                Text(
+                                    text = formatDuration(media.durationMs),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                        Text(
+                            text = media.relativePath.ifEmpty { media.displayName },
+                            fontSize = 9.sp,
+                            color = Color.LightGray,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -870,50 +1162,63 @@ fun SyncedAutoPlayVideoSurface(
     uri: Uri,
     isPlaying: Boolean,
     syncToken: Long,
+    muted: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val exoPlayer = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(ExoMediaItem.fromUri(uri))
-            repeatMode = Player.REPEAT_MODE_ONE
-            volume = 0f
-            prepare()
+    val exoPlayer = remember(context) {
+        try {
+            ExoPlayer.Builder(context).build().apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
-    LaunchedEffect(exoPlayer, isPlaying, syncToken) {
-        if (isPlaying) {
-            exoPlayer.seekTo(0L)
-            exoPlayer.playWhenReady = true
-            exoPlayer.play()
-        } else {
-            exoPlayer.pause()
-            exoPlayer.seekTo(0L)
+    LaunchedEffect(exoPlayer, uri, isPlaying, syncToken, muted) {
+        val player = exoPlayer ?: return@LaunchedEffect
+        try {
+            player.volume = if (muted) 0f else 1f
+            if (isPlaying) {
+                player.setMediaItem(ExoMediaItem.fromUri(uri))
+                player.prepare()
+                player.seekTo(0L)
+                player.playWhenReady = true
+                player.play()
+            } else {
+                player.pause()
+                player.seekTo(0L)
+            }
+        } catch (_: Exception) {
         }
     }
 
     DisposableEffect(exoPlayer) {
         onDispose {
-            exoPlayer.pause()
-            exoPlayer.seekTo(0L)
-            exoPlayer.release()
+            try {
+                exoPlayer?.pause()
+                exoPlayer?.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = exoPlayer
-                useController = false
-            }
-        },
-        update = { view ->
-            view.player = exoPlayer
-            view.useController = false
-        },
-        modifier = modifier
-    )
+    if (exoPlayer != null) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    useController = false
+                }
+            },
+            update = { view ->
+                view.player = exoPlayer
+                view.useController = false
+            },
+            modifier = modifier
+        )
+    }
 }
 
 @Composable
@@ -925,37 +1230,50 @@ fun InlineVideoPlayer(
 ) {
     val context = LocalContext.current
     val exoPlayer = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(ExoMediaItem.fromUri(uri))
-            repeatMode = Player.REPEAT_MODE_ONE
-            prepare()
+        try {
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(ExoMediaItem.fromUri(uri))
+                repeatMode = Player.REPEAT_MODE_ONE
+                prepare()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
     LaunchedEffect(exoPlayer, isPlaying) {
-        exoPlayer.playWhenReady = isPlaying
-        if (isPlaying) exoPlayer.play() else exoPlayer.pause()
+        val player = exoPlayer ?: return@LaunchedEffect
+        try {
+            player.playWhenReady = isPlaying
+            if (isPlaying) player.play() else player.pause()
+        } catch (_: Exception) {
+        }
     }
 
     DisposableEffect(exoPlayer) {
         onDispose {
-            exoPlayer.release()
+            try {
+                exoPlayer?.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = exoPlayer
-                this.useController = useController
-            }
-        },
-        update = { view ->
-            view.player = exoPlayer
-            view.useController = useController
-        },
-        modifier = modifier
-    )
+    if (exoPlayer != null) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    player = exoPlayer
+                    this.useController = useController
+                }
+            },
+            update = { view ->
+                view.player = exoPlayer
+                view.useController = useController
+            },
+            modifier = modifier
+        )
+    }
 }
 
 @Composable
@@ -973,12 +1291,13 @@ fun InteractiveCompareMediaPane(
     val frameRequest = remember(media.uri, media.isVideo) {
         ImageRequest.Builder(context)
             .data(media.uri)
+            .size(Size(480, 480))
             .apply {
                 if (media.isVideo) {
-                    videoFrameMillis(1000L)
+                    videoFrameMillis(500L)
                 }
             }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
 
@@ -1046,6 +1365,7 @@ fun InteractiveCompareMediaPane(
                 uri = media.uri,
                 isPlaying = true,
                 syncToken = syncToken,
+                muted = true,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -1075,7 +1395,7 @@ fun InteractiveCompareMediaPane(
                     .padding(5.dp)
             ) {
                 Text(
-                    text = "Synced • ${formatDuration(media.durationMs)}",
+                    text = "Muted Sync • ${formatDuration(media.durationMs)}",
                     fontSize = 9.sp,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
@@ -1134,7 +1454,7 @@ fun FullScreenMediaPreviewDialog(
                     val req = remember(media.uri) {
                         ImageRequest.Builder(context)
                             .data(media.uri)
-                            .crossfade(true)
+                            .crossfade(false)
                             .build()
                     }
                     AsyncImage(
@@ -1218,6 +1538,7 @@ fun SideBySideCompareDialog(
     onDismiss: () -> Unit,
     onOpenFullScreen: (MediaItem) -> Unit,
     onMakeOriginal: (Long) -> Unit,
+    onUnselectItem: (Long) -> Unit,
     onMarkDelete: (Long) -> Unit
 ) {
     val leftItem = group.entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: group.entries.first()
@@ -1338,11 +1659,18 @@ fun SideBySideCompareDialog(
                                         )
                                     }
                                     Text(
-                                        text = if (isOrig) "ORIG / KEEP" else "DELETE #${safeCopyIndex + 1}",
+                                        text = when {
+                                            isOrig -> "ORIG / KEEP"
+                                            isMarkedDelete -> "DELETE #${safeCopyIndex + 1}"
+                                            else -> "UNSELECTED (KEEP)"
+                                        },
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (isOrig) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.error
+                                        color = when {
+                                            isOrig -> MaterialTheme.colorScheme.primary
+                                            isMarkedDelete -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        }
                                     )
                                 }
 
@@ -1385,18 +1713,32 @@ fun SideBySideCompareDialog(
                                             fontSize = 10.sp
                                         )
                                     }
-                                    OutlinedButton(
-                                        onClick = { onMarkDelete(entry.media.id) },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(28.dp),
-                                        enabled = !isMarkedDelete,
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                                    ) {
-                                        Text(
-                                            text = if (isMarkedDelete) "Marked" else "Delete",
-                                            fontSize = 10.sp
-                                        )
+                                    if (isMarkedDelete) {
+                                        OutlinedButton(
+                                            onClick = { onUnselectItem(entry.media.id) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(28.dp),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                text = "Unselect",
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { onMarkDelete(entry.media.id) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(28.dp),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                text = "Delete",
+                                                fontSize = 10.sp
+                                            )
+                                        }
                                     }
                                 }
                             }
