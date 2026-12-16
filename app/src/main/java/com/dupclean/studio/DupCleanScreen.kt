@@ -284,7 +284,7 @@ fun DupCleanScreen(
                 if (entry.media.id != mediaId) entry
                 else {
                     val nextRole = if (entry.role == SourceRole.MARKED_DELETE) {
-                        SourceRole.UNMARKED
+                        SourceRole.ORIG_KEEP
                     } else {
                         SourceRole.MARKED_DELETE
                     }
@@ -297,12 +297,7 @@ fun DupCleanScreen(
     fun setEntryRole(groupId: String, mediaId: Long, targetRole: SourceRole) {
         updateGroupEntries(groupId) { entries ->
             entries.map { entry ->
-                when {
-                    entry.media.id == mediaId -> entry.copy(role = targetRole)
-                    targetRole == SourceRole.ORIG_KEEP && entry.role == SourceRole.ORIG_KEEP ->
-                        entry.copy(role = SourceRole.MARKED_DELETE)
-                    else -> entry
-                }
+                if (entry.media.id == mediaId) entry.copy(role = targetRole) else entry
             }
         }
     }
@@ -311,7 +306,7 @@ fun DupCleanScreen(
         updateGroupEntries(groupId) { entries ->
             entries.map { entry ->
                 if (entry.role == SourceRole.MARKED_DELETE) {
-                    entry.copy(role = SourceRole.UNMARKED)
+                    entry.copy(role = SourceRole.ORIG_KEEP)
                 } else {
                     entry
                 }
@@ -681,7 +676,7 @@ fun DupCleanScreen(
                 setEntryRole(activeGroup.groupId, selectedId, SourceRole.ORIG_KEEP)
             },
             onUnselectItem = { selectedId ->
-                setEntryRole(activeGroup.groupId, selectedId, SourceRole.UNMARKED)
+                setEntryRole(activeGroup.groupId, selectedId, SourceRole.ORIG_KEEP)
             },
             onMarkDelete = { selectedId ->
                 setEntryRole(activeGroup.groupId, selectedId, SourceRole.MARKED_DELETE)
@@ -948,13 +943,8 @@ fun VisualMediaGridTile(
     val baseConfig = LocalViewConfiguration.current
     val holdTriggerMs = 550L
     val customViewConfig = remember(baseConfig) {
-        object : ViewConfiguration {
+        object : ViewConfiguration by baseConfig {
             override val longPressTimeoutMillis: Long = holdTriggerMs
-            override val doubleTapTimeoutMillis: Long = baseConfig.doubleTapTimeoutMillis
-            override val doubleTapMinTimeMillis: Long = baseConfig.doubleTapMinTimeMillis
-            override val touchSlop: Float = baseConfig.touchSlop
-            override val minimumFlingVelocity: Float = baseConfig.minimumFlingVelocity
-            override val maximumFlingVelocity: Float = baseConfig.maximumFlingVelocity
         }
     }
     val media = entry.media

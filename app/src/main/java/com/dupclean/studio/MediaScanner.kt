@@ -98,64 +98,21 @@ object MediaScanner {
         currentCoroutineContext().ensureActive()
 
         val groups = mutableListOf<DuplicateGroup>()
-        val usedIds = mutableSetOf<Long>()
+        val groupedIds = mutableSetOf<Long>()
 
-        val bySize = allMedia
-            .filter { it.sizeBytes > 0L }
-            .groupBy { "${it.isVideo}_${it.sizeBytes}" }
-
-        for ((key, bucket) in bySize) {
-            if (bucket.size <= 1) continue
-            if (!bucket.first().isVideo) {
-                bucket.forEach { usedIds.add(it.id) }
-                groups += DuplicateGroup(
-                    groupId = "exact_$key",
-                    matchReason = "Exact Byte Size Match",
-                    entries = PriorityClassifier.assignRoles(bucket)
-                )
-            } else {
-                val sortedVideos = bucket.sortedBy { it.durationMs }
-                var cluster = mutableListOf(sortedVideos.first())
-                for (idx in 1 until sortedVideos.size) {
-                    val current = sortedVideos[idx]
-                    if (abs(current.durationMs - cluster.last().durationMs) <= 500L) {
-                        cluster += current
-                    } else {
-                        if (cluster.size > 1) {
-                            cluster.forEach { usedIds.add(it.id) }
-                            groups += DuplicateGroup(
-                                groupId = "exact_${key}_${cluster.first().id}",
-                                matchReason = "Exact Byte Size & Video Duration Match",
-                                entries = PriorityClassifier.assignRoles(cluster)
-                            )
-                        }
-                        cluster = mutableListOf(current)
-                    }
-                }
-                if (cluster.size > 1) {
-                    cluster.forEach { usedIds.add(it.id) }
-                    groups += DuplicateGroup(
-                        groupId = "exact_${key}_${cluster.first().id}",
-                        matchReason = "Exact Byte Size & Video Duration Match",
-                        entries = PriorityClassifier.assignRoles(cluster)
-                    )
-                }
-            }
-        }
-
-        val candidates = allMedia.filter { !it.isVideo && it.id !in usedIds }
+        val imageItems = allMedia.filter { !it.isVideo }
         val hashedImages = mutableListOf<MediaItem>()
         val newCacheEntries = mutableMapOf<Long, String>()
-        val totalCandidates = candidates.size
+        val totalImagesToHash = imageItems.size
 
-        candidates.forEachIndexed { index, item ->
+        imageItems.forEachIndexed { index, item ->
             currentCoroutineContext().ensureActive()
-            if (index % 15 == 0 || index == totalCandidates - 1) {
+            if (index % 15 == 0 || index == totalImagesToHash - 1) {
                 onProgress(
                     ScanProgress(
                         processed = index + 1,
-                        total = totalCandidates,
-                        stage = "Visual hash ${index + 1}/$totalCandidates (Total: $totalImages photos, $totalVideos videos)"
+                        total = totalImagesToHash,
+                        stage = "Visual hash ${index + 1}/$totalImagesToHash (Photos: $totalImages, Videos: $totalVideos)"
                     )
                 )
             }
@@ -182,33 +139,103 @@ object MediaScanner {
 
         hashCachePrefs.putBatch(newCacheEntries)
 
-        val visited = BooleanArray(hashedImages.size)
+        val visitedImages = BooleanArray(hashedImages.size)
         for (i in hashedImages.indices) {
             currentCoroutineContext().ensureActive()
-            if (visited[i]) continue
+            if (visitedImages[i]) continue
             val anchor = hashedImages[i]
             val cluster = mutableListOf(anchor)
-            visited[i] = true
+            visitedImages[i] = true
 
             for (j in i + 1 until hashedImages.size) {
-                if (visited[j]) continue
+                if (visitedImages[j]) continue
                 val candidate = hashedImages[j]
                 val fullDist = hammingDistance(anchor.fullDHash64, candidate.fullDHash64)
                 val centerDist = hammingDistance(anchor.centerDHash64, candidate.centerDHash64)
 
-                if (fullDist <= 5 && centerDist <= 4) {
-                    visited[j] = true
+                // Matches same visual content even when sizeBytes or resolution differs
+                if (fullDist <= 6 && centerDist <= 5) {
+                    visitedImages[j] = true
                     cluster += candidate
                 }
             }
 
             if (cluster.size > 1) {
+                cluster.forEach { groupedIds.add(it.id) }
+                val distinctSizes = cluster.map { it.sizeBytes }.distinct().size
+                val reason = if (distinctSizes == 1) {
+                    "Visual Match (Same Size & Content)"
+                } else {
+                    "Visual Match (Different Size / Quality)"
+                }
                 groups += DuplicateGroup(
                     groupId = "dhash_${anchor.id}",
-                    matchReason = "Visual Match (fullDHash64 + centerDHash64)",
+                    matchReason = reason,
                     entries = PriorityClassifier.assignRoles(cluster)
                 )
             }
+        }
+
+        val videoItems = allMedia.filter { it.isVideo }
+        val videosByDuration = videoItems
+            .filter { it.durationMs > 0L }
+            .sortedBy { it.durationMs }
+
+        if (videosByDuration.isNotEmpty()) {
+            val visitedVideos = BooleanArray(videosByDuration.size)
+            for (i in videosByDuration.indices) {
+                currentCoroutineContext().ensureActive()
+                if (visitedVideos[i]) continue
+                val anchor = videosByDuration[i]
+                val cluster = mutableListOf(anchor)
+                visitedVideos[i] = true
+
+                for (j in i + 1 until videosByDuration.size) {
+                    if (visitedVideos[j]) continue
+                    val candidate = videosByDuration[j]
+                    val sameDuration = abs(candidate.durationMs - anchor.durationMs) <= 600L
+                    val sameAspect = if (anchor.width > 0 && anchor.height > 0 && candidate.width > 0 && candidate.height > 0) {
+                        val r1 = anchor.width.toDouble() / anchor.height.toDouble()
+                        val r2 = candidate.width.toDouble() / candidate.height.toDouble()
+                        abs(r1 - r2) <= 0.15
+                    } else {
+                        true
+                    }
+                    if (sameDuration && sameAspect) {
+                        visitedVideos[j] = true
+                        cluster += candidate
+                    }
+                }
+
+                if (cluster.size > 1) {
+                    cluster.forEach { groupedIds.add(it.id) }
+                    val distinctSizes = cluster.map { it.sizeBytes }.distinct().size
+                    val reason = if (distinctSizes == 1) {
+                        "Video Match (Same Duration & Size)"
+                    } else {
+                        "Video Match (Same Duration, Different Quality/Size)"
+                    }
+                    groups += DuplicateGroup(
+                        groupId = "vid_${anchor.id}",
+                        matchReason = reason,
+                        entries = PriorityClassifier.assignRoles(cluster)
+                    )
+                }
+            }
+        }
+
+        val remainingBySize = allMedia
+            .filter { it.id !in groupedIds && it.sizeBytes > 0L }
+            .groupBy { "${it.isVideo}_${it.sizeBytes}" }
+
+        for ((key, bucket) in remainingBySize) {
+            if (bucket.size <= 1) continue
+            bucket.forEach { groupedIds.add(it.id) }
+            groups += DuplicateGroup(
+                groupId = "size_$key",
+                matchReason = "Same Byte Size Match",
+                entries = PriorityClassifier.assignRoles(bucket)
+            )
         }
 
         val topFolders = folderCounts.entries
@@ -224,7 +251,7 @@ object MediaScanner {
                 totalQueriedImages = totalImages,
                 totalQueriedVideos = totalVideos,
                 excludedSkippedCount = skippedCount,
-                exactMatchedCount = usedIds.size,
+                exactMatchedCount = groupedIds.size,
                 visualHashedCount = hashedImages.size
             )
         )
