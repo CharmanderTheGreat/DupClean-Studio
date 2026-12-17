@@ -5,12 +5,15 @@ import android.content.ContentUris
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 data class MediaItem(
     val id: Long,
@@ -25,7 +28,10 @@ data class MediaItem(
     val dateModifiedSec: Long,
     val isVideo: Boolean,
     val fullDHash64: Long = 0L,
-    val centerDHash64: Long = 0L
+    val centerDHash64: Long = 0L,
+    val videoStartHash64: Long = 0L,
+    val videoMidHash64: Long = 0L,
+    val videoEndHash64: Long = 0L
 )
 
 data class DuplicateEntry(
@@ -100,6 +106,7 @@ object MediaScanner {
         val groups = mutableListOf<DuplicateGroup>()
         val groupedIds = mutableSetOf<Long>()
 
+        // 1. STRICT PHOTO VISUAL MATCHING
         val imageItems = allMedia.filter { !it.isVideo }
         val hashedImages = mutableListOf<MediaItem>()
         val newCacheEntries = mutableMapOf<Long, String>()
@@ -112,7 +119,7 @@ object MediaScanner {
                     ScanProgress(
                         processed = index + 1,
                         total = totalImagesToHash,
-                        stage = "Visual hash ${index + 1}/$totalImagesToHash (Photos: $totalImages, Videos: $totalVideos)"
+                        stage = "Strict photo hash ${index + 1}/$totalImagesToHash"
                     )
                 )
             }
@@ -124,7 +131,7 @@ object MediaScanner {
                     centerDHash64 = cached.centerDHash64
                 )
             } else {
-                val computed = computeDualDHash(resolver, item)
+                val computed = computeStrictImageHashes(resolver, item)
                 if (computed != null) {
                     hashedImages += computed
                     newCacheEntries[item.id] = hashCachePrefs.serialize(
@@ -150,92 +157,84 @@ object MediaScanner {
             for (j in i + 1 until hashedImages.size) {
                 if (visitedImages[j]) continue
                 val candidate = hashedImages[j]
-                val fullDist = hammingDistance(anchor.fullDHash64, candidate.fullDHash64)
-                val centerDist = hammingDistance(anchor.centerDHash64, candidate.centerDHash64)
 
-                // Matches same visual content even when sizeBytes or resolution differs
-                if (fullDist <= 6 && centerDist <= 5) {
-                    visitedImages[j] = true
-                    cluster += candidate
-                }
+                if (!isStrictPhotoMatch(anchor, candidate)) continue
+
+                visitedImages[j] = true
+                cluster += candidate
             }
 
             if (cluster.size > 1) {
                 cluster.forEach { groupedIds.add(it.id) }
-                val distinctSizes = cluster.map { it.sizeBytes }.distinct().size
-                val reason = if (distinctSizes == 1) {
-                    "Visual Match (Same Size & Content)"
+                val sameSizeAndDims = cluster.all {
+                    it.sizeBytes == anchor.sizeBytes &&
+                        it.width == anchor.width &&
+                        it.height == anchor.height
+                }
+                val reason = if (sameSizeAndDims) {
+                    "Strict Photo Match (Same Visual, Size & Dimensions)"
                 } else {
-                    "Visual Match (Different Size / Quality)"
+                    "Strict Photo Match (Same Visual, Different Quality/Size)"
                 }
                 groups += DuplicateGroup(
-                    groupId = "dhash_${anchor.id}",
+                    groupId = "photo_${anchor.id}",
                     matchReason = reason,
                     entries = PriorityClassifier.assignRoles(cluster)
                 )
             }
         }
 
-        val videoItems = allMedia.filter { it.isVideo }
-        val videosByDuration = videoItems
-            .filter { it.durationMs > 0L }
-            .sortedBy { it.durationMs }
+        // 2. STRICT VIDEO VISUAL + METADATA MATCHING
+        val videoItems = allMedia.filter { it.isVideo && it.durationMs > 0L }
+        val hashedVideos = mutableListOf<MediaItem>()
+        val totalVideosToHash = videoItems.size
 
-        if (videosByDuration.isNotEmpty()) {
-            val visitedVideos = BooleanArray(videosByDuration.size)
-            for (i in videosByDuration.indices) {
-                currentCoroutineContext().ensureActive()
-                if (visitedVideos[i]) continue
-                val anchor = videosByDuration[i]
-                val cluster = mutableListOf(anchor)
-                visitedVideos[i] = true
-
-                for (j in i + 1 until videosByDuration.size) {
-                    if (visitedVideos[j]) continue
-                    val candidate = videosByDuration[j]
-                    val sameDuration = abs(candidate.durationMs - anchor.durationMs) <= 600L
-                    val sameAspect = if (anchor.width > 0 && anchor.height > 0 && candidate.width > 0 && candidate.height > 0) {
-                        val r1 = anchor.width.toDouble() / anchor.height.toDouble()
-                        val r2 = candidate.width.toDouble() / candidate.height.toDouble()
-                        abs(r1 - r2) <= 0.15
-                    } else {
-                        true
-                    }
-                    if (sameDuration && sameAspect) {
-                        visitedVideos[j] = true
-                        cluster += candidate
-                    }
-                }
-
-                if (cluster.size > 1) {
-                    cluster.forEach { groupedIds.add(it.id) }
-                    val distinctSizes = cluster.map { it.sizeBytes }.distinct().size
-                    val reason = if (distinctSizes == 1) {
-                        "Video Match (Same Duration & Size)"
-                    } else {
-                        "Video Match (Same Duration, Different Quality/Size)"
-                    }
-                    groups += DuplicateGroup(
-                        groupId = "vid_${anchor.id}",
-                        matchReason = reason,
-                        entries = PriorityClassifier.assignRoles(cluster)
+        videoItems.forEachIndexed { index, item ->
+            currentCoroutineContext().ensureActive()
+            if (index % 5 == 0 || index == totalVideosToHash - 1) {
+                onProgress(
+                    ScanProgress(
+                        processed = index + 1,
+                        total = totalVideosToHash,
+                        stage = "Strict video check ${index + 1}/$totalVideosToHash"
                     )
-                }
+                )
             }
+            hashedVideos += computeVideoFrameHashes(resolver, item)
         }
 
-        val remainingBySize = allMedia
-            .filter { it.id !in groupedIds && it.sizeBytes > 0L }
-            .groupBy { "${it.isVideo}_${it.sizeBytes}" }
+        val visitedVideos = BooleanArray(hashedVideos.size)
+        for (i in hashedVideos.indices) {
+            currentCoroutineContext().ensureActive()
+            if (visitedVideos[i]) continue
+            val anchor = hashedVideos[i]
+            val cluster = mutableListOf(anchor)
+            visitedVideos[i] = true
 
-        for ((key, bucket) in remainingBySize) {
-            if (bucket.size <= 1) continue
-            bucket.forEach { groupedIds.add(it.id) }
-            groups += DuplicateGroup(
-                groupId = "size_$key",
-                matchReason = "Same Byte Size Match",
-                entries = PriorityClassifier.assignRoles(bucket)
-            )
+            for (j in i + 1 until hashedVideos.size) {
+                if (visitedVideos[j]) continue
+                val candidate = hashedVideos[j]
+
+                if (!isStrictVideoMatch(anchor, candidate)) continue
+
+                visitedVideos[j] = true
+                cluster += candidate
+            }
+
+            if (cluster.size > 1) {
+                cluster.forEach { groupedIds.add(it.id) }
+                val sameSize = cluster.map { it.sizeBytes }.distinct().size == 1
+                val reason = if (sameSize) {
+                    "Strict Video Match (Same Frames, Duration & Size)"
+                } else {
+                    "Strict Video Match (Same Frames & Duration, Different Quality)"
+                }
+                groups += DuplicateGroup(
+                    groupId = "vid_${anchor.id}",
+                    matchReason = reason,
+                    entries = PriorityClassifier.assignRoles(cluster)
+                )
+            }
         }
 
         val topFolders = folderCounts.entries
@@ -255,6 +254,63 @@ object MediaScanner {
                 visualHashedCount = hashedImages.size
             )
         )
+    }
+
+    private fun isStrictPhotoMatch(a: MediaItem, b: MediaItem): Boolean {
+        if (a.fullDHash64 == 0L || b.fullDHash64 == 0L) return false
+        if (a.centerDHash64 == 0L || b.centerDHash64 == 0L) return false
+
+        // Aspect ratio must be nearly identical (prevents cropped/different framing matches)
+        if (!isSimilarAspectRatio(a, b, maxDiff = 0.03)) return false
+
+        // Dimensions must not wildly differ (prevents distinct UI/banner/collage matches)
+        if (!isSimilarDimensions(a, b, maxRatio = 1.25)) return false
+
+        // Near-zero Hamming distance on both full image and center crop
+        val fullDist = hammingDistance(a.fullDHash64, b.fullDHash64)
+        val centerDist = hammingDistance(a.centerDHash64, b.centerDHash64)
+        return fullDist <= 1 && centerDist <= 1
+    }
+
+    private fun isStrictVideoMatch(a: MediaItem, b: MediaItem): Boolean {
+        // Duration must match within 200ms
+        if (abs(a.durationMs - b.durationMs) > 200L) return false
+
+        // Resolution & aspect ratio must match closely
+        if (!isSimilarAspectRatio(a, b, maxDiff = 0.03)) return false
+        if (!isSimilarDimensions(a, b, maxRatio = 1.25)) return false
+
+        // Byte size ratio must be reasonably close even when re-encoded
+        if (a.sizeBytes <= 0L || b.sizeBytes <= 0L) return false
+        val sizeRatio = max(a.sizeBytes, b.sizeBytes).toDouble() / min(a.sizeBytes, b.sizeBytes).toDouble()
+        if (sizeRatio > 1.25) return false
+
+        // Compare extracted start, mid, and end frames when available
+        val hasFramesA = a.videoStartHash64 != 0L && a.videoMidHash64 != 0L && a.videoEndHash64 != 0L
+        val hasFramesB = b.videoStartHash64 != 0L && b.videoMidHash64 != 0L && b.videoEndHash64 != 0L
+        if (hasFramesA && hasFramesB) {
+            val startDist = hammingDistance(a.videoStartHash64, b.videoStartHash64)
+            val midDist = hammingDistance(a.videoMidHash64, b.videoMidHash64)
+            val endDist = hammingDistance(a.videoEndHash64, b.videoEndHash64)
+            return startDist <= 2 && midDist <= 2 && endDist <= 2
+        }
+
+        // If frame extraction was unavailable, require exact byte size + exact resolution
+        return a.sizeBytes == b.sizeBytes && a.width == b.width && a.height == b.height
+    }
+
+    private fun isSimilarAspectRatio(a: MediaItem, b: MediaItem, maxDiff: Double): Boolean {
+        if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return true
+        val ratioA = a.width.toDouble() / a.height.toDouble()
+        val ratioB = b.width.toDouble() / b.height.toDouble()
+        return abs(ratioA - ratioB) <= maxDiff
+    }
+
+    private fun isSimilarDimensions(a: MediaItem, b: MediaItem, maxRatio: Double): Boolean {
+        if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return true
+        val wRatio = max(a.width, b.width).toDouble() / min(a.width, b.width).toDouble()
+        val hRatio = max(a.height, b.height).toDouble() / min(a.height, b.height).toDouble()
+        return wRatio <= maxRatio && hRatio <= maxRatio
     }
 
     private data class QueryOutcome(
@@ -398,7 +454,7 @@ object MediaScanner {
         return QueryOutcome(list, skipped)
     }
 
-    private fun computeDualDHash(resolver: ContentResolver, item: MediaItem): MediaItem? {
+    private fun computeStrictImageHashes(resolver: ContentResolver, item: MediaItem): MediaItem? {
         return try {
             val orientation = resolver.openInputStream(item.uri)?.use { exifStream ->
                 ExifInterface(exifStream).getAttributeInt(
@@ -407,7 +463,7 @@ object MediaScanner {
                 )
             } ?: ExifInterface.ORIENTATION_NORMAL
 
-            val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+            val opts = BitmapFactory.Options().apply { inSampleSize = 1 }
             val rawBitmap = resolver.openInputStream(item.uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, opts)
             } ?: return null
@@ -429,6 +485,48 @@ object MediaScanner {
             item.copy(fullDHash64 = fullHash, centerDHash64 = centerHash)
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun computeVideoFrameHashes(resolver: ContentResolver, item: MediaItem): MediaItem {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(resolver.openFileDescriptor(item.uri, "r")?.fileDescriptor)
+            val durUs = max(1L, item.durationMs * 1000L)
+            val startUs = min(durUs - 1L, durUs / 10L)
+            val midUs = min(durUs - 1L, durUs / 2L)
+            val endUs = min(durUs - 1L, (durUs * 9L) / 10L)
+
+            val hStart = retriever.getFrameAtTime(startUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { frame ->
+                val h = dHash64(frame)
+                if (!frame.isRecycled) frame.recycle()
+                h
+            } ?: 0L
+
+            val hMid = retriever.getFrameAtTime(midUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { frame ->
+                val h = dHash64(frame)
+                if (!frame.isRecycled) frame.recycle()
+                h
+            } ?: 0L
+
+            val hEnd = retriever.getFrameAtTime(endUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { frame ->
+                val h = dHash64(frame)
+                if (!frame.isRecycled) frame.recycle()
+                h
+            } ?: 0L
+
+            item.copy(
+                videoStartHash64 = hStart,
+                videoMidHash64 = hMid,
+                videoEndHash64 = hEnd
+            )
+        } catch (_: Exception) {
+            item
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
