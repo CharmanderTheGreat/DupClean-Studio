@@ -80,3 +80,7 @@ call C:\Gradle\gradle-8.9\bin\gradle.bat installDebug && adb shell am start -n c
   * Registered `VideoFrameDecoder.Factory()` in Coil for video frame thumbnails, integrated Media3 `ExoPlayer` for inline/full-screen playback, switched to explicit manual **Scan Now** controls with compact stats, and added Android 13/14+ runtime permission gating in `MainActivity.kt`.
 * **2026-12-15 — Viewport-Synced Video Previews & Visual-First Grid**
   * Replaced manual grid play buttons with `LazyListState` visibility-aware playback that auto-plays visible duplicate videos in sync and pauses/resets when off-screen, pinned `ORIG / KEEP` on the left with horizontally scrollable ranked duplicates on the right, and added a single centered `Compare` pill.
+* **2026-12-16 — Unselect Controls, Lighter Previews & Cleanup Summary**
+  * Added per-item delete selection toggling (`DEL` vs `KEEP`), a per-group `Unselect All` button, post-cleanup deleted count and reclaimed storage feedback, ~550ms long-press synced video playback with safer `ExoPlayer` reuse, and capped Coil thumbnail sizes (`crossfade(false)`).
+* **2026-12-17 — Strict Visual/Video Matching & Quality-First Roles
+  * Tightened photo `dHash64` matching (`fullDist <= 1 && centerDist <= 1` with aspect ratio and dimension ratio checks), added duration/resolution/size-ratio and start/mid/end frame hash verification for videos, and updated PriorityClassifier to prioritize higher quality (`width * height`, then `sizeBytes`) for `ORIG_KEEP` and mark lower-quality copies for deletion.
