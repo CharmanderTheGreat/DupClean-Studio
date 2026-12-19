@@ -1,7 +1,9 @@
 package com.dupclean.studio
 
+import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -50,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -60,13 +63,9 @@ import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import coil.size.Size
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,19 +102,19 @@ fun DupCleanScreen(
     onRequestMoreMedia: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val exclusionPrefs = remember { FolderExclusionPrefs(context) }
-    val hashCachePrefs = remember { HashCachePrefs(context) }
     val mediaImageLoader = rememberMediaImageLoader()
 
-    var groups by remember { mutableStateOf<List<DuplicateGroup>>(emptyList()) }
-    var detectedFolders by remember { mutableStateOf<List<String>>(emptyList()) }
-    var scanStats by remember { mutableStateOf<ScanStats?>(null) }
-    var scanJob by remember { mutableStateOf<Job?>(null) }
-    var scanProgress by remember { mutableStateOf<ScanProgress?>(null) }
+    val scanUiState by ScanCoordinator.state.collectAsState()
+    val groups = scanUiState.groups
+    val detectedFolders = scanUiState.detectedFolders
+    val scanStats = scanUiState.stats
+    val scanProgress = scanUiState.progress
+    val isScanning = scanUiState.isScanning
+
     var selectedTab by remember { mutableStateOf(MediaFilterTab.ALL) }
     var screenshotsOnlyMode by remember { mutableStateOf(false) }
-    var comparingGroup by remember { mutableStateOf<DuplicateGroup?>(null) }
+    var comparingGroupId by remember { mutableStateOf<String?>(null) }
     var fullScreenPreviewItem by remember { mutableStateOf<MediaItem?>(null) }
     var showExclusionSheet by remember { mutableStateOf(false) }
     var excludedFolders by remember { mutableStateOf(exclusionPrefs.getExcludedFolders().toList()) }
@@ -127,7 +126,33 @@ fun DupCleanScreen(
     var activeSyncedGroupId by remember { mutableStateOf<String?>(null) }
     var syncHoldToken by remember { mutableLongStateOf(0L) }
 
-    val isScanning = scanJob?.isActive == true
+    val comparingGroup = remember(groups, comparingGroupId) {
+        comparingGroupId?.let { id -> groups.firstOrNull { it.groupId == id } }
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode)
+    }
+
+    fun triggerScan(clearSummary: Boolean = true) {
+        activeSyncedGroupId = null
+        if (clearSummary) {
+            deletionSummary = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode)
+    }
 
     val quickExclusionSuggestions = remember(detectedFolders) {
         (detectedFolders + listOf(
@@ -138,36 +163,6 @@ fun DupCleanScreen(
         )).distinct().take(6)
     }
 
-    fun triggerScan(clearSummary: Boolean = true) {
-        activeSyncedGroupId = null
-        if (clearSummary) {
-            deletionSummary = null
-        }
-        scanJob?.cancel()
-        scanJob = scope.launch {
-            try {
-                scanProgress = ScanProgress(0, 0, "Preparing scan...")
-                val result = withContext(Dispatchers.IO) {
-                    MediaScanner.scanDuplicates(
-                        resolver = context.contentResolver,
-                        exclusionPrefs = exclusionPrefs,
-                        hashCachePrefs = hashCachePrefs,
-                        screenshotsOnly = screenshotsOnlyMode,
-                        onProgress = { progress ->
-                            scanProgress = progress
-                        }
-                    )
-                }
-                groups = result.groups
-                detectedFolders = result.detectedFolders
-                scanStats = result.stats
-            } catch (_: CancellationException) {
-            } finally {
-                scanProgress = null
-            }
-        }
-    }
-
     val deleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
@@ -176,9 +171,11 @@ fun DupCleanScreen(
         if (result.resultCode == Activity.RESULT_OK && batch.isNotEmpty()) {
             val reclaimed = batch.sumOf { it.media.sizeBytes }
             val deletedIds = batch.map { it.media.id }.toSet()
-            groups = groups.mapNotNull { g ->
-                val remaining = g.entries.filterNot { it.media.id in deletedIds }
-                if (remaining.size >= 2) g.copy(entries = remaining) else null
+            ScanCoordinator.updateGroups { currentGroups ->
+                currentGroups.mapNotNull { g ->
+                    val remaining = g.entries.filterNot { it.media.id in deletedIds }
+                    if (remaining.size >= 2) g.copy(entries = remaining) else null
+                }
             }
             deletionSummary = DeletionSummary(
                 deletedCount = batch.size,
@@ -266,14 +263,9 @@ fun DupCleanScreen(
     }
 
     fun updateGroupEntries(groupId: String, transform: (List<DuplicateEntry>) -> List<DuplicateEntry>) {
-        groups = groups.map { g ->
-            if (g.groupId != groupId) g
-            else {
-                val updatedGroup = g.copy(entries = transform(g.entries))
-                if (comparingGroup?.groupId == groupId) {
-                    comparingGroup = updatedGroup
-                }
-                updatedGroup
+        ScanCoordinator.updateGroups { currentGroups ->
+            currentGroups.map { g ->
+                if (g.groupId != groupId) g else g.copy(entries = transform(g.entries))
             }
         }
     }
@@ -398,7 +390,13 @@ fun DupCleanScreen(
                             )
                         }
                         IconButton(
-                            onClick = { if (isScanning) scanJob?.cancel() else triggerScan() },
+                            onClick = {
+                                if (isScanning) {
+                                    ScanCoordinator.cancelBackgroundScan(context)
+                                } else {
+                                    triggerScan()
+                                }
+                            },
                             modifier = Modifier.size(30.dp)
                         ) {
                             Icon(
@@ -433,7 +431,7 @@ fun DupCleanScreen(
                     ) {
                         if (isScanning) {
                             OutlinedButton(
-                                onClick = { scanJob?.cancel() },
+                                onClick = { ScanCoordinator.cancelBackgroundScan(context) },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
@@ -548,26 +546,45 @@ fun DupCleanScreen(
 
                     scanProgress?.let { progress ->
                         Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = progress.stage,
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = progress.stage,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (progress.total > 0) {
+                                val pct = ((progress.processed * 100f) / progress.total)
+                                    .toInt()
+                                    .coerceIn(0, 100)
+                                Text(
+                                    text = "${progress.processed}/${progress.total} ($pct%)",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(start = 6.dp)
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(3.dp))
                         if (progress.total > 0) {
                             LinearProgressIndicator(
                                 progress = { progress.processed.toFloat() / progress.total.toFloat() },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(3.dp)
+                                    .height(4.dp)
                             )
                         } else {
                             LinearProgressIndicator(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(3.dp)
+                                    .height(4.dp)
                             )
                         }
                     }
@@ -634,7 +651,7 @@ fun DupCleanScreen(
                         imageLoader = mediaImageLoader,
                         onCompare = {
                             activeSyncedGroupId = null
-                            comparingGroup = group
+                            comparingGroupId = group.groupId
                         },
                         onOpenFullScreen = { media ->
                             activeSyncedGroupId = null
@@ -670,7 +687,7 @@ fun DupCleanScreen(
         SideBySideCompareDialog(
             group = activeGroup,
             imageLoader = mediaImageLoader,
-            onDismiss = { comparingGroup = null },
+            onDismiss = { comparingGroupId = null },
             onOpenFullScreen = { media -> fullScreenPreviewItem = media },
             onMakeOriginal = { selectedId ->
                 setEntryRole(activeGroup.groupId, selectedId, SourceRole.ORIG_KEEP)
