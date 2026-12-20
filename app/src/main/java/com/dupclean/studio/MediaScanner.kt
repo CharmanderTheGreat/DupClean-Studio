@@ -72,17 +72,37 @@ object MediaScanner {
         exclusionPrefs: FolderExclusionPrefs,
         hashCachePrefs: HashCachePrefs,
         screenshotsOnly: Boolean = false,
+        includedFolders: Set<String> = emptySet(),
+        applyExclusions: Boolean = false,
         onProgress: (ScanProgress) -> Unit = {}
     ): ScanResult {
         onProgress(ScanProgress(0, 0, "Querying MediaStore..."))
         val folderCounts = mutableMapOf<String, Int>()
         var skippedCount = 0
 
-        val imageQuery = queryImages(resolver, exclusionPrefs, folderCounts, screenshotsOnly)
+        val normalizedIncluded = includedFolders
+            .map { exclusionPrefs.normalizePath(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        val imageQuery = queryImages(
+            resolver = resolver,
+            exclusionPrefs = exclusionPrefs,
+            folderCounts = folderCounts,
+            screenshotsOnly = screenshotsOnly,
+            includedFolders = normalizedIncluded,
+            applyExclusions = applyExclusions
+        )
         val videoQuery = if (screenshotsOnly) {
             QueryOutcome(emptyList(), 0)
         } else {
-            queryVideos(resolver, exclusionPrefs, folderCounts)
+            queryVideos(
+                resolver = resolver,
+                exclusionPrefs = exclusionPrefs,
+                folderCounts = folderCounts,
+                includedFolders = normalizedIncluded,
+                applyExclusions = applyExclusions
+            )
         }
 
         skippedCount += imageQuery.skipped + videoQuery.skipped
@@ -106,7 +126,6 @@ object MediaScanner {
         val groups = mutableListOf<DuplicateGroup>()
         val groupedIds = mutableSetOf<Long>()
 
-        // 1. STRICT PHOTO VISUAL MATCHING
         val imageItems = allMedia.filter { !it.isVideo }
         val hashedImages = mutableListOf<MediaItem>()
         val newCacheEntries = mutableMapOf<Long, String>()
@@ -184,7 +203,6 @@ object MediaScanner {
             }
         }
 
-        // 2. STRICT VIDEO VISUAL + METADATA MATCHING
         val videoItems = allMedia.filter { it.isVideo && it.durationMs > 0L }
         val hashedVideos = mutableListOf<MediaItem>()
         val totalVideosToHash = videoItems.size
@@ -256,36 +274,38 @@ object MediaScanner {
         )
     }
 
+    private fun isIncludedInSelectedFolders(
+        normalizedPath: String,
+        includedFolders: Set<String>
+    ): Boolean {
+        if (includedFolders.isEmpty()) return true
+        if (normalizedPath.isEmpty()) return false
+        return includedFolders.any { target ->
+            normalizedPath == target || normalizedPath.startsWith("$target/")
+        }
+    }
+
     private fun isStrictPhotoMatch(a: MediaItem, b: MediaItem): Boolean {
         if (a.fullDHash64 == 0L || b.fullDHash64 == 0L) return false
         if (a.centerDHash64 == 0L || b.centerDHash64 == 0L) return false
 
-        // Aspect ratio must be nearly identical (prevents cropped/different framing matches)
         if (!isSimilarAspectRatio(a, b, maxDiff = 0.03)) return false
-
-        // Dimensions must not wildly differ (prevents distinct UI/banner/collage matches)
         if (!isSimilarDimensions(a, b, maxRatio = 1.25)) return false
 
-        // Near-zero Hamming distance on both full image and center crop
         val fullDist = hammingDistance(a.fullDHash64, b.fullDHash64)
         val centerDist = hammingDistance(a.centerDHash64, b.centerDHash64)
         return fullDist <= 1 && centerDist <= 1
     }
 
     private fun isStrictVideoMatch(a: MediaItem, b: MediaItem): Boolean {
-        // Duration must match within 200ms
         if (abs(a.durationMs - b.durationMs) > 200L) return false
-
-        // Resolution & aspect ratio must match closely
         if (!isSimilarAspectRatio(a, b, maxDiff = 0.03)) return false
         if (!isSimilarDimensions(a, b, maxRatio = 1.25)) return false
 
-        // Byte size ratio must be reasonably close even when re-encoded
         if (a.sizeBytes <= 0L || b.sizeBytes <= 0L) return false
         val sizeRatio = max(a.sizeBytes, b.sizeBytes).toDouble() / min(a.sizeBytes, b.sizeBytes).toDouble()
         if (sizeRatio > 1.25) return false
 
-        // Compare extracted start, mid, and end frames when available
         val hasFramesA = a.videoStartHash64 != 0L && a.videoMidHash64 != 0L && a.videoEndHash64 != 0L
         val hasFramesB = b.videoStartHash64 != 0L && b.videoMidHash64 != 0L && b.videoEndHash64 != 0L
         if (hasFramesA && hasFramesB) {
@@ -295,7 +315,6 @@ object MediaScanner {
             return startDist <= 2 && midDist <= 2 && endDist <= 2
         }
 
-        // If frame extraction was unavailable, require exact byte size + exact resolution
         return a.sizeBytes == b.sizeBytes && a.width == b.width && a.height == b.height
     }
 
@@ -322,7 +341,9 @@ object MediaScanner {
         resolver: ContentResolver,
         exclusionPrefs: FolderExclusionPrefs,
         folderCounts: MutableMap<String, Int>,
-        screenshotsOnly: Boolean
+        screenshotsOnly: Boolean,
+        includedFolders: Set<String>,
+        applyExclusions: Boolean
     ): QueryOutcome {
         val list = mutableListOf<MediaItem>()
         var skipped = 0
@@ -359,7 +380,11 @@ object MediaScanner {
                 if (normalized.isNotEmpty()) {
                     folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
                 }
-                if (exclusionPrefs.isExcluded(relPath)) {
+                if (!isIncludedInSelectedFolders(normalized, includedFolders)) {
+                    skipped++
+                    continue
+                }
+                if (applyExclusions && exclusionPrefs.isExcluded(relPath)) {
                     skipped++
                     continue
                 }
@@ -391,7 +416,9 @@ object MediaScanner {
     private fun queryVideos(
         resolver: ContentResolver,
         exclusionPrefs: FolderExclusionPrefs,
-        folderCounts: MutableMap<String, Int>
+        folderCounts: MutableMap<String, Int>,
+        includedFolders: Set<String>,
+        applyExclusions: Boolean
     ): QueryOutcome {
         val list = mutableListOf<MediaItem>()
         var skipped = 0
@@ -430,7 +457,11 @@ object MediaScanner {
                 if (normalized.isNotEmpty()) {
                     folderCounts[normalized] = (folderCounts[normalized] ?: 0) + 1
                 }
-                if (exclusionPrefs.isExcluded(relPath)) {
+                if (!isIncludedInSelectedFolders(normalized, includedFolders)) {
+                    skipped++
+                    continue
+                }
+                if (applyExclusions && exclusionPrefs.isExcluded(relPath)) {
                     skipped++
                     continue
                 }
