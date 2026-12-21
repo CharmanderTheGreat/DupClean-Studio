@@ -12,6 +12,7 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -24,6 +25,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
@@ -114,6 +116,7 @@ fun DupCleanScreen(
 
     var selectedTab by remember { mutableStateOf(MediaFilterTab.ALL) }
     var screenshotsOnlyMode by remember { mutableStateOf(false) }
+    var selectedTargetFolders by remember { mutableStateOf(emptySet<String>()) }
     var comparingGroupId by remember { mutableStateOf<String?>(null) }
     var fullScreenPreviewItem by remember { mutableStateOf<MediaItem?>(null) }
     var showExclusionSheet by remember { mutableStateOf(false) }
@@ -133,7 +136,7 @@ fun DupCleanScreen(
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode)
+        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode, selectedTargetFolders)
     }
 
     fun triggerScan(clearSummary: Boolean = true) {
@@ -151,14 +154,14 @@ fun DupCleanScreen(
                 return
             }
         }
-        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode)
+        ScanCoordinator.startBackgroundScan(context, screenshotsOnlyMode, selectedTargetFolders)
     }
 
-    val quickExclusionSuggestions = remember(detectedFolders) {
+    val quickFolderSuggestions = remember(detectedFolders) {
         (detectedFolders + listOf(
             "DCIM/Camera",
-            "Pictures/Instagram",
             "Pictures/WhatsApp Images",
+            "Pictures/Instagram",
             "Movies"
         )).distinct().take(6)
     }
@@ -294,37 +297,6 @@ fun DupCleanScreen(
         }
     }
 
-    fun unselectAllInGroup(groupId: String) {
-        updateGroupEntries(groupId) { entries ->
-            entries.map { entry ->
-                if (entry.role == SourceRole.MARKED_DELETE) {
-                    entry.copy(role = SourceRole.ORIG_KEEP)
-                } else {
-                    entry
-                }
-            }
-        }
-    }
-
-    fun markAllDuplicatesInGroup(groupId: String) {
-        updateGroupEntries(groupId) { entries ->
-            val keepEntry = entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: entries.first()
-            entries.map { entry ->
-                if (entry.media.id == keepEntry.media.id) {
-                    entry.copy(role = SourceRole.ORIG_KEEP)
-                } else {
-                    entry.copy(role = SourceRole.MARKED_DELETE)
-                }
-            }
-        }
-    }
-
-    fun resetGroupRoles(groupId: String) {
-        updateGroupEntries(groupId) { entries ->
-            PriorityClassifier.assignRoles(entries.map { it.media })
-        }
-    }
-
     val filteredGroups = remember(groups, selectedTab) {
         when (selectedTab) {
             MediaFilterTab.ALL -> groups
@@ -385,7 +357,7 @@ fun DupCleanScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.FolderOff,
-                                contentDescription = "Exclude Folders",
+                                contentDescription = "Folder Exceptions",
                                 modifier = Modifier.size(17.dp)
                             )
                         }
@@ -445,7 +417,15 @@ fun DupCleanScreen(
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 modifier = Modifier.height(30.dp)
                             ) {
-                                Text("Scan Now", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (selectedTargetFolders.isNotEmpty()) {
+                                        "Scan (${selectedTargetFolders.size} Folders)"
+                                    } else {
+                                        "Scan Now"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
 
@@ -454,7 +434,7 @@ fun DupCleanScreen(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Text("Exclusions (${excludedFolders.size})", fontSize = 11.sp)
+                            Text("Exceptions (${excludedFolders.size})", fontSize = 11.sp)
                         }
 
                         if (markedAll.isNotEmpty()) {
@@ -485,21 +465,28 @@ fun DupCleanScreen(
                             label = { Text("Screenshots Only", fontSize = 10.sp) },
                             modifier = Modifier.height(26.dp)
                         )
-                        quickExclusionSuggestions.forEach { folder ->
-                            val isExcluded = excludedFolders.contains(folder)
+                        if (selectedTargetFolders.isNotEmpty()) {
                             FilterChip(
-                                selected = isExcluded,
+                                selected = false,
+                                onClick = { selectedTargetFolders = emptySet() },
+                                label = { Text("All Folders", fontSize = 10.sp) },
+                                modifier = Modifier.height(26.dp)
+                            )
+                        }
+                        quickFolderSuggestions.forEach { folder ->
+                            val isSelected = selectedTargetFolders.contains(folder)
+                            FilterChip(
+                                selected = isSelected,
                                 onClick = {
-                                    if (isExcluded) {
-                                        exclusionPrefs.removeFolder(folder)
+                                    selectedTargetFolders = if (isSelected) {
+                                        selectedTargetFolders - folder
                                     } else {
-                                        exclusionPrefs.addFolder(folder)
+                                        selectedTargetFolders + folder
                                     }
-                                    excludedFolders = exclusionPrefs.getExcludedFolders().toList()
                                 },
                                 label = {
                                     Text(
-                                        text = if (isExcluded) "Skipped: $folder" else "Skip $folder",
+                                        text = if (isSelected) "Only: $folder" else folder,
                                         fontSize = 10.sp
                                     )
                                 },
@@ -599,7 +586,7 @@ fun DupCleanScreen(
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                                     Text(
-                                        text = "Photos: ${stats.totalQueriedImages} • Videos: ${stats.totalQueriedVideos} • Skipped: ${stats.excludedSkippedCount}",
+                                        text = "Photos: ${stats.totalQueriedImages} • Videos: ${stats.totalQueriedVideos} • Filtered Out: ${stats.excludedSkippedCount}",
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Medium,
                                         lineHeight = 13.sp
@@ -667,15 +654,6 @@ fun DupCleanScreen(
                         },
                         onToggleDeleteItem = { targetId ->
                             toggleDeleteSelection(group.groupId, targetId)
-                        },
-                        onUnselectAll = {
-                            unselectAllInGroup(group.groupId)
-                        },
-                        onMarkAllDuplicates = {
-                            markAllDuplicatesInGroup(group.groupId)
-                        },
-                        onResetRoles = {
-                            resetGroupRoles(group.groupId)
                         }
                     )
                 }
@@ -740,10 +718,7 @@ fun VisualDuplicateGroupCard(
     onCompare: () -> Unit,
     onOpenFullScreen: (MediaItem) -> Unit,
     onHoldSyncChange: (Boolean) -> Unit,
-    onToggleDeleteItem: (Long) -> Unit,
-    onUnselectAll: () -> Unit,
-    onMarkAllDuplicates: () -> Unit,
-    onResetRoles: () -> Unit
+    onToggleDeleteItem: (Long) -> Unit
 ) {
     val origEntry = remember(group.entries) {
         group.entries.firstOrNull { it.role == SourceRole.ORIG_KEEP } ?: group.entries.first()
@@ -757,153 +732,100 @@ fun VisualDuplicateGroupCard(
                     .thenByDescending { it.media.dateAddedSec }
             )
     }
-    val markedInGroupCount = remember(group.entries) {
-        group.entries.count { it.role == SourceRole.MARKED_DELETE }
-    }
 
     OutlinedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp)
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(6.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+                .padding(6.dp)
         ) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                if (duplicateEntries.size <= 1) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
+            if (duplicateEntries.size <= 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VisualMediaGridTile(
+                        entry = origEntry,
+                        rankBadge = "ORIG",
+                        imageLoader = imageLoader,
+                        isSyncPlaying = isGroupSyncPlaying,
+                        syncToken = syncToken,
+                        onTapPreview = { onOpenFullScreen(origEntry.media) },
+                        onHoldSyncChange = onHoldSyncChange,
+                        onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    duplicateEntries.firstOrNull()?.let { dupEntry ->
                         VisualMediaGridTile(
-                            entry = origEntry,
-                            rankBadge = "ORIG",
+                            entry = dupEntry,
+                            rankBadge = "#1",
                             imageLoader = imageLoader,
                             isSyncPlaying = isGroupSyncPlaying,
                             syncToken = syncToken,
-                            onTapPreview = { onOpenFullScreen(origEntry.media) },
+                            onTapPreview = { onOpenFullScreen(dupEntry.media) },
                             onHoldSyncChange = onHoldSyncChange,
-                            onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
+                            onToggleDelete = { onToggleDeleteItem(dupEntry.media.id) },
                             modifier = Modifier.weight(1f)
                         )
-                        duplicateEntries.firstOrNull()?.let { dupEntry ->
+                    }
+                }
+
+                CenterComparePill(
+                    totalCount = group.entries.size,
+                    onClick = onCompare,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VisualMediaGridTile(
+                        entry = origEntry,
+                        rankBadge = "ORIG",
+                        imageLoader = imageLoader,
+                        isSyncPlaying = isGroupSyncPlaying,
+                        syncToken = syncToken,
+                        onTapPreview = { onOpenFullScreen(origEntry.media) },
+                        onHoldSyncChange = onHoldSyncChange,
+                        onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
+                        modifier = Modifier.weight(0.46f)
+                    )
+
+                    LazyRow(
+                        modifier = Modifier.weight(0.54f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        itemsIndexed(
+                            items = duplicateEntries,
+                            key = { _, item -> item.media.id }
+                        ) { index, dupEntry ->
                             VisualMediaGridTile(
                                 entry = dupEntry,
-                                rankBadge = "#1",
+                                rankBadge = "#${index + 1}",
                                 imageLoader = imageLoader,
                                 isSyncPlaying = isGroupSyncPlaying,
                                 syncToken = syncToken,
                                 onTapPreview = { onOpenFullScreen(dupEntry.media) },
                                 onHoldSyncChange = onHoldSyncChange,
                                 onToggleDelete = { onToggleDeleteItem(dupEntry.media.id) },
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.width(156.dp)
                             )
                         }
                     }
-
-                    CenterComparePill(
-                        totalCount = group.entries.size,
-                        onClick = onCompare,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        VisualMediaGridTile(
-                            entry = origEntry,
-                            rankBadge = "ORIG",
-                            imageLoader = imageLoader,
-                            isSyncPlaying = isGroupSyncPlaying,
-                            syncToken = syncToken,
-                            onTapPreview = { onOpenFullScreen(origEntry.media) },
-                            onHoldSyncChange = onHoldSyncChange,
-                            onToggleDelete = { onToggleDeleteItem(origEntry.media.id) },
-                            modifier = Modifier.weight(0.46f)
-                        )
-
-                        LazyRow(
-                            modifier = Modifier.weight(0.54f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            itemsIndexed(
-                                items = duplicateEntries,
-                                key = { _, item -> item.media.id }
-                            ) { index, dupEntry ->
-                                VisualMediaGridTile(
-                                    entry = dupEntry,
-                                    rankBadge = "#${index + 1}",
-                                    imageLoader = imageLoader,
-                                    isSyncPlaying = isGroupSyncPlaying,
-                                    syncToken = syncToken,
-                                    onTapPreview = { onOpenFullScreen(dupEntry.media) },
-                                    onHoldSyncChange = onHoldSyncChange,
-                                    onToggleDelete = { onToggleDeleteItem(dupEntry.media.id) },
-                                    modifier = Modifier.width(156.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    CenterComparePill(
-                        totalCount = group.entries.size,
-                        onClick = onCompare,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .padding(start = 132.dp)
-                    )
                 }
-            }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    onClick = onMarkAllDuplicates,
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = "Mark All Dups (${duplicateEntries.size})",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
-                }
-                if (markedInGroupCount > 0) {
-                    Surface(
-                        onClick = onUnselectAll,
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = "Unselect All ($markedInGroupCount)",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                Surface(
-                    onClick = onResetRoles,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = "Reset Priority",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                    )
-                }
+                CenterComparePill(
+                    totalCount = group.entries.size,
+                    onClick = onCompare,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 132.dp)
+                )
             }
         }
     }
@@ -945,6 +867,39 @@ private fun CenterComparePill(
 }
 
 @Composable
+private fun SelectDeleteCircle(
+    checked: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(26.dp)
+            .clip(CircleShape)
+            .background(
+                if (checked) MaterialTheme.colorScheme.error
+                else Color.Black.copy(alpha = 0.55f)
+            )
+            .border(
+                width = 2.dp,
+                color = if (checked) MaterialTheme.colorScheme.error else Color.White,
+                shape = CircleShape
+            )
+            .clickableSafe(onClick = onClick)
+    ) {
+        if (checked) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Selected for Delete",
+                tint = MaterialTheme.colorScheme.onError,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@Composable
 fun VisualMediaGridTile(
     entry: DuplicateEntry,
     rankBadge: String,
@@ -966,7 +921,6 @@ fun VisualMediaGridTile(
     }
     val media = entry.media
     val isMarkedForDelete = entry.role == SourceRole.MARKED_DELETE
-    val isOrigKeep = entry.role == SourceRole.ORIG_KEEP
 
     val request = remember(media.uri, media.isVideo) {
         ImageRequest.Builder(context)
@@ -984,16 +938,9 @@ fun VisualMediaGridTile(
     Surface(
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
-            width = when {
-                isMarkedForDelete -> 2.dp
-                isOrigKeep -> 2.dp
-                else -> 1.dp
-            },
-            color = when {
-                isMarkedForDelete -> MaterialTheme.colorScheme.error
-                isOrigKeep -> MaterialTheme.colorScheme.primary
-                else -> MaterialTheme.colorScheme.outlineVariant
-            }
+            width = if (isMarkedForDelete) 2.dp else 1.dp,
+            color = if (isMarkedForDelete) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.outlineVariant
         ),
         modifier = modifier
     ) {
@@ -1070,33 +1017,29 @@ fun VisualMediaGridTile(
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    SelectDeleteCircle(
+                        checked = isMarkedForDelete,
+                        onClick = onToggleDelete
+                    )
+
                     Surface(
-                        onClick = onToggleDelete,
-                        color = when {
-                            isMarkedForDelete -> MaterialTheme.colorScheme.error
-                            isOrigKeep -> MaterialTheme.colorScheme.primary
-                            else -> Color.Black.copy(alpha = 0.72f)
+                        color = if (isMarkedForDelete) {
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.9f)
+                        } else {
+                            Color.Black.copy(alpha = 0.65f)
                         },
-                        shape = RoundedCornerShape(6.dp)
+                        shape = RoundedCornerShape(5.dp)
                     ) {
                         Text(
-                            text = when {
-                                isMarkedForDelete -> "DEL $rankBadge"
-                                isOrigKeep -> "KEEP ORIG"
-                                else -> "KEPT $rankBadge"
-                            },
-                            fontSize = 10.sp,
+                            text = rankBadge,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = when {
-                                isMarkedForDelete -> MaterialTheme.colorScheme.onError
-                                isOrigKeep -> MaterialTheme.colorScheme.onPrimary
-                                else -> Color.White
-                            },
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                         )
                     }
                 }

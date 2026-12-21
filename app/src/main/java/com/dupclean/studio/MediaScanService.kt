@@ -25,6 +25,7 @@ class MediaScanService : Service() {
         const val ACTION_START_SCAN = "com.dupclean.studio.action.START_SCAN"
         const val ACTION_CANCEL_SCAN = "com.dupclean.studio.action.CANCEL_SCAN"
         const val EXTRA_SCREENSHOTS_ONLY = "extra_screenshots_only"
+        const val EXTRA_INCLUDED_FOLDERS = "extra_included_folders"
 
         private const val CHANNEL_ID = "dupclean_scan_progress"
         private const val PROGRESS_NOTIF_ID = 4101
@@ -58,13 +59,14 @@ class MediaScanService : Service() {
                     return START_NOT_STICKY
                 }
                 val screenshotsOnly = intent.getBooleanExtra(EXTRA_SCREENSHOTS_ONLY, false)
-                startScanInForeground(screenshotsOnly)
+                val includedFolders = intent.getStringArrayListExtra(EXTRA_INCLUDED_FOLDERS)?.toSet() ?: emptySet()
+                startScanInForeground(screenshotsOnly, includedFolders)
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startScanInForeground(screenshotsOnly: Boolean) {
+    private fun startScanInForeground(screenshotsOnly: Boolean, includedFolders: Set<String>) {
         acquireWakeLock()
         ScanCoordinator.setScanningStarted()
         val initialNotif = buildProgressNotification(
@@ -91,6 +93,8 @@ class MediaScanService : Service() {
                     exclusionPrefs = exclusionPrefs,
                     hashCachePrefs = hashCachePrefs,
                     screenshotsOnly = screenshotsOnly,
+                    includedFolders = includedFolders,
+                    applyExclusions = includedFolders.isEmpty(),
                     onProgress = { progress ->
                         ScanCoordinator.updateProgress(progress)
                         val now = System.currentTimeMillis()

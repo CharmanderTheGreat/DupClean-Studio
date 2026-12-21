@@ -20,11 +20,16 @@ object ScanCoordinator {
     private val _state = MutableStateFlow(ScanUiState())
     val state: StateFlow<ScanUiState> = _state.asStateFlow()
 
-    fun startBackgroundScan(context: Context, screenshotsOnly: Boolean) {
+    fun startBackgroundScan(
+        context: Context,
+        screenshotsOnly: Boolean,
+        includedFolders: Set<String> = emptySet()
+    ) {
         val appContext = context.applicationContext
         val intent = Intent(appContext, MediaScanService::class.java).apply {
             action = MediaScanService.ACTION_START_SCAN
             putExtra(MediaScanService.EXTRA_SCREENSHOTS_ONLY, screenshotsOnly)
+            putStringArrayListExtra(MediaScanService.EXTRA_INCLUDED_FOLDERS, ArrayList(includedFolders))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             appContext.startForegroundService(intent)
